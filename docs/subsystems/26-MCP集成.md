@@ -210,7 +210,7 @@ while True:
 
 **最后一次读被剩余时间限制，所以它先到期**——不会出现"墙钟到了但还在等一个 30 秒的读"。
 
-### 4.2 `framing_broken`：一次超限之后整条连接作废
+### 4.2 `framing_broken`：帧失步与可恢复超时的区分
 
 ```python
 _FRAMING_BROKEN_MESSAGE = (
@@ -219,13 +219,12 @@ _FRAMING_BROKEN_MESSAGE = (
 )
 ```
 
-理由写在超限分支的注释里：
+stdio 是**逐行 JSON-RPC**，没有帧长度前缀，因此按故障性质分成两类处理：
 
-> Same reasoning as the byte cap below: **we abandon the read mid-stream, so the next request would desynchronize.**
+- **不可恢复的帧失步（设 `_framing_broken = True`，整条传输永久报废）**：单行超字节上限、整响应超字节上限或超墙钟上限，或流读到 EOF。中途放弃读取半条消息会让流里残余字节污染下一次请求的响应，因此必须报废连接并重连。
+- **可恢复的逐行等待超时与 `CancelledError`（不设 `_framing_broken = True`）**：请求被调用方取消或单行读超时时，transport 通过 `_send_cancel_best_effort()` 向服务端发送 `notifications/cancelled`，保持底层 stdio 管道继续可用；后续收到的过期迟到响应会按 JSON-RPC `id` 自动忽略，不再误杀整条会话连接。
 
-stdio 是**逐行 JSON-RPC**，没有帧长度前缀。中途放弃读取意味着流里还剩半条消息，下一个请求会读到那个残骸并把它当成自己的响应。
-
-所以超限不是"这次失败"，是**这条传输永久报废**，必须重连。
+HTTP/SSE 传输同样通过 `_is_timeout_error()` 识别 `httpx.TimeoutException`，在超时或取消时触发 `notifications/cancelled` 通知，并通过 `_emit_mcp_progress()` 透传服务器推送的进度消息。
 
 ### 4.3 死连接的三种消息
 

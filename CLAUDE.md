@@ -142,8 +142,8 @@ Plus `shell/` as the terminal frontend (Ink/React, calls server over HTTP).
 | Layer | Directory | Source lines (non-test) | Responsibility |
 |---|---|---|---|
 | Infrastructure | `common/` | 2.1k | Paths, SQLite connection, YAML read/write, hash chain, Vault credential store, sensitive rules SSoT. Zero business logic. |
-| Execution | `engine/` | 38.0k | Agent framework: LLM, pipeline + ReAct, sub-agents (`worktree` isolation + live progress), memory, skills, tools (eager core schemas + `FileSnapshot` checkpoints), safety (guard/audit/taint/rules), OS sandbox (Seatbelt/bwrap/doctor + live stdout/stderr streaming), observability. Zero platform knowledge. |
-| Content | `agents/` | 10.9k | Smith identity seed, pipelines, gates, conditions, tools, skills, subagents, hooks, safety rules. Pure content. |
+| Execution | `engine/` | 39.4k | Agent framework: LLM (Anthropic prompt caching + OpenAI-compatible), pipeline + ReAct (active-turn compaction + read-only batching), sub-agents (`worktree` isolation + live progress), memory, skills, tools (eager core schemas + `FileSnapshot` checkpoints), safety (guard/audit/taint/rules), OS sandbox (Seatbelt/bwrap/doctor + live stdout/stderr streaming), observability. Zero platform knowledge. |
+| Content | `agents/` | 11.1k | Smith identity seed, pipelines, gates, conditions, tools, skills, subagents, hooks, safety rules. Pure content. |
 | Platform | `server/` | 7.6k | FastAPI. Orchestration, session/side-session/checkpoint-rewind/agent/auto-task lifecycle, 48 HTTP/SSE endpoints (47 router endpoints across `agent`/`config`/`vault` + `/api/health`). |
 | Terminal UI | `shell/` | 12.8k TS | Ink shell (`smith`, `smith doctor`). Dual-channel TUI (`/side`), `/undo` checkpoint rewind, live tool/sub-agent progress, steering, approval cards, auto-starts the backend. |
 
@@ -493,13 +493,15 @@ python3 docs/check-links.py
 cd server && uv run uvicorn app.main:app --port 8000
 ```
 
-Current test inventory: engine 1,371 tests (including 26-case replay eval suite
-across 8 categories; 1 Linux `bwrap` test skipped on macOS), server 280 tests
-(33 files; 5 skipped), shell 41 test files (~327 test cases). The engine's
-Seatbelt skips appear on Linux only; every one carries
-`@pytest.mark.skipif(sys.platform != "darwin")`, so on macOS they run instead.
-A Seatbelt test *failing* rather than skipping on Linux means that marker is
-missing — add it.
+Current test inventory: engine 1,419 tests (including 26-case replay eval suite
+across 8 categories and Round 2 hardening suites; 1 Linux `bwrap` test skipped
+on macOS), server 280 tests (33 files; 5 skipped), shell 41 test files (326 test
+cases). GitHub Actions CI (`.github/workflows/ci.yml`) runs all 4 jobs (`Docs
+Links`, `Engine Tests & Replay Eval` with Linux `bwrap`, `Server Tests`, `Shell
+Lint, Build & Test`). The engine's Seatbelt skips appear on Linux only; every
+one carries `@pytest.mark.skipif(sys.platform != "darwin")`, so on macOS they
+run instead. A Seatbelt test *failing* rather than skipping on Linux means that
+marker is missing — add it.
 
 Environment notes:
 - `shell` has 12 auth-dependent tests that fail on a container with no

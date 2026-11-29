@@ -278,6 +278,7 @@ graph LR
 | 让记忆可治理 | `d3cd2a7`、`b71be4b`、`8f88412` | secret redaction、双视图收敛、审核、受限 fallback 与可恢复清理 | 长期记忆是有证据、有预算的编译产物，不是对话日志的复制品 |
 | 让结论有证据 | `fa34ce0` | evidence binding、risk-tier triage、hash-chained audit logs | gate 结论、工具证据和审计记录需要可对应、可回放、可发现篡改 |
 | 以真实失效模式加固 | `36d7ad5`、`69ea7c0`、`ddad1c3`、`0425d05` | 原子审批、hook 取消、硬链接敏感文件检测、对抗审计修复 | 并发、TOCTOU、文件别名和取消不是边缘问题，必须进入运行时设计 |
+| 引擎自迭代加固（Round 1 & 2） | `9482589`（2026-11-29） | 26 用例 Replay Eval Harness（`engine/tests/eval/`）、写前快照 `/undo`、实时 stdout/stderr 与子 Agent 进度流、子 Agent `git worktree` 隔离、单轮长尾压缩 `compact_active_turn_rounds`、单流空闲 watchdog、MCP 超时/取消与 Anthropic thinking 块校验、核心工具常驻 schema、4-job CI | 将引擎可靠性、上下文稳健性、工具原子性与回归门禁整体收敛为可重复验证的工程基线 |
 
 ## 工程实践
 
@@ -285,7 +286,7 @@ graph LR
 2. 改动 tool provider 时，先确认参数仍经过 `ToolPolicy`、`ToolGuard` 和审批路径；安全层必须先于可重试的软挑战执行。
 3. 改动 pipeline 时，明确每个 node 的输入产物、允许工具、gate 证据、回退目标和用户暂停语义。
 4. 改动记忆时，验证敏感信息过滤、Reviewer/fallback 边界、两视图预算、offset 与可恢复清理；不能把完整原始聊天直接写入长期视图。
-5. 改动 Run 恢复或并发行为时，补充所有权、取消和重复提交的回归测试。
+5. 改动 Run 恢复、上下文压缩、工具链或并发行为时，补充回归测试并运行 26 用例离线回放评测集（`cd engine && uv run python -m tests.eval.run_eval --mode replay`）。
 
 ## 自测题
 

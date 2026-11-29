@@ -2,7 +2,7 @@
 
 ## 本章结论
 
-每个主题只有一篇正本。当前基线为 **最新 `main`（`1215fcd`）**：每条断言都能追溯到源码路径或测试，追不到的一律标为“计划中”。被取代的旧稿在 [`archive/`](archive)，不是当前事实。
+每个主题只有一篇正本。当前基线为 **最新 `main`（`9482589`）**：每条断言都能追溯到源码路径或测试，追不到的一律标为“计划中”。被取代的旧稿在 [`archive/`](archive)，不是当前事实。
 
 写作与维护契约见 [00 · 文档阅读指南与表达规范](00-文档阅读指南与表达规范.md)。
 
@@ -92,16 +92,16 @@ graph LR
 | 文档 | 讲什么 | 规模（非测试源码） |
 | --- | --- | --- |
 | [40 · Common](layers/40-Common.md) | 路径根、YAML、SQLite 连接、审计哈希链、Vault 凭据库、敏感规则 SSoT。零业务逻辑 | 2.1k 行 |
-| [41 · Engine](layers/41-Engine.md) | 执行框架总览、模块地图、核心契约、Hook 框架、非目标 | 38.0k 行 |
-| [42 · Agents](layers/42-Agents.md) | 身份/管线/技能/工具/子 Agent 类型/hook 的内容契约 | 10.9k 行 |
+| [41 · Engine](layers/41-Engine.md) | 执行框架总览、模块地图、核心契约、Hook 框架、Replay Eval 评测套件、非目标 | 39.4k 行 |
+| [42 · Agents](layers/42-Agents.md) | 身份/管线/技能/工具/子 Agent 类型/hook 的内容契约 | 11.1k 行 |
 | [43 · Server](layers/43-Server.md) | 47 个路由端点 + `/api/health`（含 checkpoints/rewind）、14 个 service、并发、`/side`、调度器、鉴权 | 7.6k 行 |
-| [44 · Shell](layers/44-Shell.md) | Ink/React 终端 UI、双通道 `/side`、`/undo` 回滚、实时工具/子 Agent 进度、Steering、`smith doctor`、SSE 事件投影、后端守护 | 12.8k 行 TS（含测试 19.7k） |
+| [44 · Shell](layers/44-Shell.md) | Ink/React 终端 UI、24 个斜杠命令、双通道 `/side`、`/undo` 回滚、实时工具/子 Agent 进度、Steering、`smith doctor`、SSE 事件投影、后端守护 | 12.8k 行 TS（含测试 19.7k） |
 
 ### project —— 项目治理
 
 | 文档 | 讲什么 | 规范性 |
 | --- | --- | --- |
-| [50 · 开发规范](project/50-开发规范.md) | 分层约束、质量命令、提交前检查 | 规范性 |
+| [50 · 开发规范](project/50-开发规范.md) | 分层约束、质量命令、CI 与提交前检查 | 规范性 |
 | [51 · 路线图](project/51-路线图.md) | 当前基线、待办与前置条件 | 非规范性 |
 | [52 · 竞品对比](project/52-竞品对比.md) | 外部架构模式对照与借鉴原则 | 非规范性 |
 
@@ -133,8 +133,7 @@ graph LR
    python3 docs/check-links.py     # 退出码 0 = 全部可解析
    ```
 
-   仓库不使用 CI，`.githooks/pre-push` 需手动启用且只跑测试，所以这条规则的执行者
-   就是上面这条命令。
+   该检查已接入 GitHub Actions CI（[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 的 `Docs Links` 作业），每次 PR 与合入 `main` 时自动执行。
 7. 新增文档在所属段的编号区间内取下一个号，不重排既有编号——重排会让所有外部引用失效。
 
 ## 当前能力边界
