@@ -1119,7 +1119,7 @@ if (typeof payload.stale !== "boolean") return "it is too old to report whether 
 ```mermaid
 flowchart LR
     A["用户输入"] --> B{"以什么开头"}
-    B -->|"/"| C["斜杠命令面板<br/>20 个固定命令"]
+    B -->|"/"| C["斜杠命令面板<br/>24 个固定命令"]
     B -->|"@"| D["技能提及<br/>skill-mention.ts"]
     B -->|"/skill &lt;name&gt;"| E["显式装载技能"]
     B -->|"其它"| F["普通消息"]
@@ -1165,41 +1165,41 @@ flowchart LR
 
 ## 13. 测试
 
-`shell/src` 里测试文件占 5.7k 行（16.4k 总量的 35%）：
+`shell/src` 里测试文件占 **6.9k 行**（41 个测试文件，19.7k 总量的 35%），涵盖 API/SSE、双通道 `/side`、`/undo` 检查点回滚、流式 Markdown、窄终端布局与终端注入净化等核心路径；主要大测试文件包括：
 
-| 测试 | 行数 | 覆盖 |
-|---|---|---|
-| `api.test.ts` | 760 | HTTP 客户端与 SSE |
-| `bridge.test.ts` | 714 | 命令分发与事件消费 |
-| `input.test.ts` | 570 | 按键处理 |
-| `transcript-state.test.ts` | 512 | 状态机（纯函数，好测） |
-| `commands.test.ts` | 426 | 20 个命令 |
-| `transcript.test.tsx` | 281 | 渲染 |
-| `store.test.ts` | 267 | 状态容器 |
-| `panel-components.test.tsx` | 257 | 面板组件 |
-| `setup.test.ts` | 194 | 配置向导 |
-| `window-size.test.tsx` | 124 | 窗口尺寸 |
-| `ink-static-cache.test.tsx` | 119 | **Static 缓存行为** |
-| `dev-server.test.ts` | 113 | 后端生命周期 |
+| 测试 | 覆盖 |
+|---|---|
+| `api.test.ts` | HTTP 客户端、SSE 解码与 URL 构造 |
+| `bridge.test.ts` | 命令分发、批处理、竞态与事件消费 |
+| `input.test.ts` | 按键处理与责任链 |
+| `transcript-state.test.ts` | 会话记录状态机（纯函数，含 `TOOL_OUTPUT_DELTA` / `SUBAGENT_PROGRESS`） |
+| `commands.test.ts` | 24 个面板命令（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
+| `transcript.test.tsx` | 渲染与实时输出流 |
+| `store.test.ts` | 状态容器 |
+| `panel-components.test.tsx` | 面板组件 |
+| `setup.test.ts` | 配置向导 |
+| `window-size.test.tsx` | 窗口尺寸与窄终端 |
+| `ink-static-cache.test.tsx` | **Static 缓存行为**（显式传入 `interactive: true`，确保在 `CI=true` 下也验证真实交互缓存） |
+| `dev-server.test.ts` | 后端生命周期与 OpenAPI 契约检查 |
 
 **`ink-static-cache.test.tsx` 单独存在**，说明 `Static` 的重印问题被认真对待——它有专门的回归测试。
 
 ### 13.0 测试锁住了什么
 
-`shell/src/*.test.ts(x)` **304 个测试**：
+`shell/src/*.test.ts(x)` 共 **41 个测试文件 / 326 个测试用例**（其中主要行为簇包括 SSE 解码、按键责任链、转录状态机、命令面板、面板渲染、HUD 与终端注入防护）：
 
-| 文件 | 数量 | 覆盖 |
-|---|---|---|
-| `api.test.ts` | 34 | SSE 解码、HTTP 错误、URL 构造 |
-| `input.test.ts` | 27 | 19 个处理器的责任链 |
-| `transcript-state.test.ts` | 26 | 会话记录的状态机 |
-| `bridge.test.ts` | 23 | 批处理、竞态、状态更新 |
-| `commands.test.ts` | 20 | 20 个斜杠命令 |
-| `panel-components.test.tsx` | 19 | 面板渲染 |
-| `transcript.test.tsx` | 17 | 会话记录渲染 |
-| `store.test.ts` | 13 | 状态容器 |
-| `setup.test.ts` / **`sanitize.test.ts`** / `hud.test.ts` | 各 11 | 向导、**注入防护**、HUD |
-| 其余 | 92 | composer、approval、text-layout 等 |
+| 测试文件 | 覆盖重点 |
+|---|---|
+| `api.test.ts` | SSE 解码、HTTP 错误、URL 构造 |
+| `input.test.ts` | 键盘处理器责任链 |
+| `transcript-state.test.ts` | 会话记录状态机（含实时工具输出与子 Agent 进度） |
+| `bridge.test.ts` | 批处理、竞态、双通道状态更新与 `/undo` |
+| `commands.test.ts` | 24 个固定斜杠命令与 `/skill` 解析 |
+| `panel-components.test.tsx` | 面板渲染 |
+| `transcript.test.tsx` | 会话记录渲染 |
+| `store.test.ts` | 状态容器 |
+| `setup.test.ts` / **`sanitize.test.ts`** / `hud.test.ts` | 向导、**注入防护**、HUD 预算展示 |
+| 其余 30 个测试文件 | composer、approval、diff-block、streaming-markdown、doctor、text-layout 等 |
 
 #### 注入防护：11 个测试逐条对应 §5.9–5.12
 

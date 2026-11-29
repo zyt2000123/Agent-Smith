@@ -577,38 +577,42 @@ flowchart TD
 
 ```python
 _CONTEXT_LIMIT_MARKERS = (...)
+
+def is_context_limit_text(text: str) -> bool: ...
 ```
 
 provider 报告"上下文超了"的方式五花八门：HTTP 状态码可能是 400 也可能是 413，错误码字段可能叫 `code` / `type` / `error.code`，而有些中转站只在消息文本里说。
 
-所以要**按文本标记识别**，然后抛 `LLMContextLengthError`——ReAct 循环的 `_is_context_limit_error()` 靠这个类型决定要不要触发一次上下文恢复重试（见 [04 · Engine 核心执行](20-Agent-Loop.md) §4.1）。
+所以统一通过 `_http.py::is_context_limit_text()` **按文本标记识别**，然后抛 `LLMContextLengthError`——ReAct 循环的 `_is_context_limit_error()` 靠这个类型决定要不要触发一次上下文恢复重试（见 [20 · Agent Loop](20-Agent-Loop.md) §九）。
 
 **把一个模糊的外部信号收敛成一个精确的内部类型**，是适配器层的核心价值。
 
 ---
 
-## 8. Anthropic 适配器的四个翻译难点
+## 8. Anthropic 适配器的翻译难点
 
-`adapters/anthropic.py` 654 行，比 OpenAI 的 482 行大 35%。差额几乎全在**消息格式翻译**上——引擎内部用 OpenAI 风格的消息数组，Anthropic 的 Messages API 结构不同。
+`adapters/anthropic.py` 823 行，比 OpenAI 的 521 行大近 60%。差额几乎全在**消息格式翻译、结构化 prompt caching 与 extended thinking 块校验**上——引擎内部用 OpenAI 风格的消息数组，Anthropic 的 Messages API 结构不同。
 
 ```mermaid
 flowchart TD
     A["引擎的 OpenAI 风格消息"] --> B["_translate_messages()"]
-    B --> C["_assistant_content()<br/>助手消息可能是 str 或 block 数组"]
+    B --> C["_assistant_content()<br/>校验 thinking signature / redacted_thinking"]
     B --> D["_order_user_blocks()<br/>user 块必须按特定顺序"]
     B --> E["_merge_content() / _content_blocks()<br/>相邻同角色消息要合并"]
     B --> F["_append_message()"]
     A --> G["_translate_tools()<br/>function schema 转 tool schema"]
-    B --> H["_with_cache_breakpoint()<br/>插入缓存断点"]
+    A --> S["_build_system_blocks()<br/>结构化 system 缓存块"]
+    B --> H["_with_cache_breakpoint()<br/>反向跳过 thinking 块插入缓存断点"]
     H --> I["_request_body()"]
 ```
 
 | 难点 | 处理 |
 |---|---|
-| **system 消息位置不同** | OpenAI 放在消息数组里，Anthropic 是顶层 `system` 字段 |
+| **system 消息位置不同** | OpenAI 放在消息数组里，Anthropic 是顶层 `system` 字段（由 `_build_system_blocks()` 拆成带 `cache_control` 的结构化块） |
 | **相邻同角色消息** | Anthropic 要求 user/assistant 交替，相邻同角色必须合并（`_merge_content`） |
 | **内容可以是字符串或块数组** | `_content_blocks()` / `_copy_content()` / `_text_content()` 三个函数处理这个多态 |
-| **user 块顺序有要求** | `_order_user_blocks()` 保证 tool_result 块排在文本块前面 |
+| **user 块顺序有要求** | `_order_user_blocks()` 保证 `tool_result` 块排在文本块前面 |
+| **extended thinking 块校验** | `_assistant_content()` 会主动丢弃缺少非空 `signature` 的 `thinking` 块以及 `data` 为空的 `redacted_thinking` 块，避免多轮回放时触发 Anthropic 400 拒收 |
 
 ### 8.1 缓存断点
 
@@ -616,7 +620,7 @@ flowchart TD
 def _with_cache_breakpoint(...)
 ```
 
-Anthropic 的 prompt 缓存需要在消息里插一个显式的 `cache_control` 标记。**断点位置就是 `prefix_cache_key` 对应的那个稳定前缀边界**（见 [04 · Engine 核心执行](20-Agent-Loop.md) §2.4）。
+Anthropic 的 prompt 缓存需要在消息里插一个显式的 `cache_control` 标记。**断点位置对应稳定前缀边界**（见 [22 · 上下文治理](22-上下文治理.md)）。此外，由于 Anthropic 禁止在 `thinking` / `redacted_thinking` 块上附加 `cache_control`，`_with_cache_breakpoint()` 会从末尾**反向扫描跳过 thinking 类块**，把断点精确落在最后一个可缓存内容块上（同时 `_build_system_blocks()` 为 `system` 段附加独立断点）。
 
 这解释了为什么 `ProviderCapabilities.prefix_cache_key` 默认是 `False`：OpenAI 的缓存是自动的（按前缀匹配），Anthropic 需要显式断点。**同一个概念在两个 provider 上的实现完全不同**，所以能力必须显式声明。
 

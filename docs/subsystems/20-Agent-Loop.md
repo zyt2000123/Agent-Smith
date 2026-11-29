@@ -45,16 +45,16 @@ Agent-Smith 的 Agent Loop 不是"一个 while 循环调 LLM"，而是**一条�
 
 ## 三、ReAct 单轮的完整形状
 
-`engine/execution/react/react_loop.py::react_event_loop`（1941 行，纯 helper / 流式组装器已拆分至 `react_helpers.py`）。在 lazy schema 模式下，核心高频工具（`CORE_EAGER_TOOL_NAMES`：`read_file` / `write_file` / `edit_file` / `list_dir` / `glob_files` / `grep` / `shell`）首轮常驻，免去额外 `get_tool_schema` 往返；其余长尾工具仍按需加载。一轮的顺序是固定的：
+`engine/execution/react/react_loop.py::react_event_loop`（2143 行，纯 helper / 流式组装器已拆分至 `react_helpers.py`，570 行）。在 lazy schema 模式下，核心高频工具（`CORE_EAGER_TOOL_NAMES`：`read_file` / `write_file` / `edit_file` / `list_dir` / `glob_files` / `grep` / `shell`）首轮常驻，免去额外 `get_tool_schema` 往返；其余长尾工具仍按需加载。一轮的顺序是固定的：
 
 ```
 ① 硬上限裁剪    conversation > 40 条 → 保头 2 + 保尾 28，切点必须落在配对边界
         ↓
-② 预算测量      measure_request → 检查统一 TaskBudget 与压缩触发线
+② 预算测量      measure_request → 检查统一 TaskBudget 预检（含剩余预算/墙钟）与压缩触发线
         ↓
-③ 请求装配      fit_request：剪工具输出 → 模型压缩 → 确定性裁剪（滑出副作用记入 DroppedActionLedger）
+③ 请求装配      fit_request：剪工具输出 → 模型压缩（含单轮长尾 compact_active_turn_rounds） → 确定性裁剪（滑出副作用记入 DroppedActionLedger）
         ↓         不 fit → INCOMPLETE(context_capacity_exhausted)，直接结束
-④ 调用模型      优先 chat_events 流式（按 TaskBudget 预扣与动态裁剪 max_tokens）；失败按条件回退 chat
+④ 调用模型      优先 chat_events 流式（按 TaskBudget 预扣、动态裁剪 max_tokens 与每流空闲 watchdog）；失败按条件回退 chat
         ↓
 ⑤ finish 分诊   length / content_filter / error / other / stop
         ↓
@@ -79,14 +79,15 @@ Agent-Smith 的 Agent Loop 不是"一个 while 循环调 LLM"，而是**一条�
 | 同一错误重复 | `MAX_IDENTICAL_TOOL_ERRORS` | 6 | 同名工具 + 同前缀错误连续出现 |
 | 截断续写 | `MAX_LENGTH_CONTINUATIONS` | 2 | `finish_reason == "length"` |
 | 假结尾修复 | `MAX_INCOMPLETE_FINAL_REPAIRS` | 2 | 结尾只是"接下来我去查…" |
-| 统一硬预算 | `TaskBudget`（`task_budget.py`） | 配置驱动 | 单轮硬限制 **Token 总量**、**墙钟时间**与 **USD 成本**（含子 Agent 嵌套预扣/核销与无定价模型 `warn_only`/`fail_closed` 策略），实时广播 `BUDGET_UPDATE` |
+| 统一硬预算 | `TaskBudget`（`task_budget.py`） | 配置驱动 | 单轮硬限制 **Token 总量**、**墙钟时间**与 **USD 成本**（调用前预检、含子 Agent 嵌套预扣/核销与无定价模型 `warn_only`/`fail_closed` 策略），实时广播 `BUDGET_UPDATE` |
 
 纯 preflight 轮**不消耗任何主预算**——它没有产生证据，也没有失败，只是被要求先去看一眼。把"在干活"和"在打转"用可判定信号分开，是这套预算能同时防死循环又不误杀长任务的原因。
 
-### 关键设计：同轮纯只读工具并发、实时输出流与中途 Steering
+### 关键设计：同轮纯只读工具并发、实时输出流、流空闲 Watchdog 与中途 Steering
 
 - **只读工具并发（`engine/execution/react/tool_batch.py`）**：单轮内连续出现的静态纯只读工具调用（满足 `permission_level == "read"`、`concurrency != "serial"`、`side_effect == "none"`、`not is_write_tool`、`not reads_private_data`）会以最多 `MAX_PARALLEL_READ_TOOLS = 8` 个 `asyncio.Task` 并发执行；任何写、串行、网络外发、私有数据或特殊工具都充当严格屏障，保证污点追踪与哈希链审计顺序确定。
 - **实时工具/子 Agent 输出流**：串行工具执行期间，ReAct 通过 `use_output_delta_callback` 与 `use_subagent_progress_callback` 将 `shell` 子进程的实时 stdout/stderr 分片（`TOOL_OUTPUT_DELTA`）和子 Agent 进度（`SUBAGENT_PROGRESS`）桥接到父事件流，避免长耗时命令或委派任务呈现“黑盒静默”。
+- **单流空闲 Watchdog**：`react_loop` 对 `chat_events` 迭代器包裹按事件空闲超时守卫，防止上游 SSE 静默挂死永久占用 Run 与预算；超时后按正常流错误路径结算或（无语义 delta 时）回退非流式。
 - **中途 Steering（`engine/execution/steering.py`）**：活跃 Run 注册一个 `SteeringInbox` 到全局 `STEERING_BROKER`（容量上限 8 条 / 16k 字符，单轮最多 `MAX_STEERING_CONTINUATIONS = 3` 次纠偏续跑）。用户在运行期间经 `/steer` 发送的纠偏消息会在安全检查点注入并触发 `STEERING_APPLIED`；若 Run 处于不可注入状态或结束时仍残留，则发出 `STEERING_DEFERRED`。
 
 ### 关键设计："假结尾"检测
@@ -121,13 +122,13 @@ Agent-Smith 的 Agent Loop 不是"一个 while 循环调 LLM"，而是**一条�
 
 ## 五、事件契约
 
-`engine/execution/events.py` 定义 **31 种 `EventType`**。按用途分四组：
+`engine/execution/events.py` 定义 **33 种 `EventType`**。按用途分四组：
 
 | 组 | 事件 |
 |---|---|
 | **生命周期** | `RUN_STARTED` `ROUTE_DECIDED` `DONE` `INCOMPLETE` `FAILED` `RUN_FINISHED` |
 | **内容与纠偏** | `RAW_RESPONSE_EVENT` `THINKING` `TEXT_DELTA` `SMITH_UI` `SMITH_UI_FALLBACK` `STEERING_APPLIED` `STEERING_DEFERRED` |
-| **工具与门禁** | `TOOL_CALL_START` `TOOL_CALL_RESULT` `SKILL_START` `SKILL_END` `GATE_RESULT` `GATE_EVIDENCE` `BACKTRACK` `BLOCKED` `AWAITING_INPUT` |
+| **工具、委派与门禁** | `TOOL_CALL_START` `TOOL_OUTPUT_DELTA` `TOOL_CALL_RESULT` `SUBAGENT_PROGRESS` `SKILL_START` `SKILL_END` `GATE_RESULT` `GATE_EVIDENCE` `BACKTRACK` `BLOCKED` `AWAITING_INPUT` |
 | **计量、上下文与草稿** | `TOKEN_USAGE` `CONTEXT_USAGE` `BUDGET_UPDATE` `CONTEXT_ACTIONS_ELIDED` `CONTEXT_COMPRESSION_START` `CONTEXT_COMPRESSION_END` `PROVISIONAL_TEXT_DELTA` `PROVISIONAL_COMMIT` `PROVISIONAL_RETRACT` |
 
 ### 草稿三件套（provisional lifecycle）

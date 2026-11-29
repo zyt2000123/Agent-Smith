@@ -192,8 +192,7 @@ loader 不会加载它们，也不报错；可加载技能为 16 个。
 `grep`、`shell`、`git_ops`、`read_pdf`、`render_pdf_page`、`web_search`、`web_fetch`、
 `web_crawl`、`todo`、`skill_manage`、`skill_load`、`memory_ops`、`render_ui`、
 `get_current_time`、`sub_agent`。
-其中 `memory_ops` 与 `skill_load` 已注册但不在默认 profile 的 `tools.enabled`
-白名单内，默认调不到。
+其中默认 profile（`agents/smith/config.yaml`）启用了 18 个（含 `skill_load`），仅 `memory_ops`（隐藏）与 `sub_agent`（按需启用）不在默认 `tools.enabled` 白名单内，默认调不到。
 
 新增工具的最低要求：
 
@@ -211,4 +210,4 @@ Smith 是 MCP client。配置的 stdio 或 streamable HTTP server 由 `engine.mc
 
 ## 运行时可编辑内容
 
-`~/.agent-smith/agent/skills/` 用于用户安装技能；`builtin/skills/` 用于发行版携带的技能，两者不能混为一类。`context.md`、`memory/recent.md` 与 `memory/durable.md` 是受 Memory Policy 维护的视图；`SMITH.md` 则由用户维护，自动学习不能覆盖它。详见[记忆系统](../subsystems/21-记忆系统.md)。
+`~/.agent-smith/agent/skills/` 用于用户安装技能；`builtin/skills/` 用于发行版携带的技能，两者不能混为一类。`context.md`、`memory/recent.jsonl` 与 `memory/durable.md` 是受 Memory Policy 维护的文件（其中 `recent.jsonl` 为追加式证据日志，`context.md` 与 `durable.md` 为正式渲染视图）；`SMITH.md` 则由用户维护，自动学习不能覆盖它。详见[记忆系统](../subsystems/21-记忆系统.md)。
