@@ -105,6 +105,7 @@ class FactGate:
         self._scope = f"{context.session_id}:{context.turn_id}"
         self._checked: set[str] = set()
         self._pending: set[str] = set()
+        self._read_files: set[str] = set()
         self._tool_registry: dict[str, ToolDefinition] = tool_registry or {}
 
     def begin_round(self) -> None:
@@ -112,6 +113,27 @@ class FactGate:
 
         self._checked.update(self._pending)
         self._pending.clear()
+
+    def _resolve_read_path_args(self, tool_name: str) -> tuple[str, ...]:
+        """Return file-path argument names for read-only file inspection tools."""
+        defn = self._tool_registry.get(tool_name)
+        if defn is not None and not defn.is_write_tool and defn.path_args:
+            return defn.path_args
+        if tool_name == "read_file":
+            return ("path", "file_path")
+        return ()
+
+    def record_read(self, call: ToolCall) -> None:
+        """Record a successfully read file path as established evidence for this turn."""
+        if not self.enabled:
+            return
+        read_path_args = self._resolve_read_path_args(call.name)
+        if not read_path_args:
+            return
+        for arg in read_path_args:
+            raw_path = call.arguments.get(arg)
+            if isinstance(raw_path, str) and raw_path.strip():
+                self._read_files.add(_normalize_path(raw_path))
 
     def _resolve_read_actions(self, tool_name: str) -> frozenset[str] | None:
         """Return the read-only actions for *tool_name*, or ``None``.
@@ -163,6 +185,16 @@ class FactGate:
             if not raw_path:
                 return FactGateResult(False)
             path = _normalize_path(str(raw_path))
+            # Evidence already gathered this turn: the agent read this exact
+            # file before modifying it, so a blind-edit challenge is redundant.
+            if path in self._read_files:
+                return FactGateResult(False)
+            # Creating a brand-new file that does not yet exist on disk cannot
+            # corrupt existing contents or break existing callers.  Normalized
+            # runtime calls always supply absolute paths; relative synthetic
+            # paths in unit tests keep the legacy challenge behavior.
+            if call.name == "write_file" and os.path.isabs(path) and not Path(path).exists():
+                return FactGateResult(False)
             key = f"{self._scope}:file:{path}"
             if key in self._checked:
                 return FactGateResult(False)

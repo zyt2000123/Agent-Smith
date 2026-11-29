@@ -268,6 +268,18 @@ export type StreamEvent =
   | { type: "steering_deferred"; steerIds: string[]; items: SteerItem[] }
   | { type: "thinking"; text: string; done: boolean }
   | { type: "tool_call"; id: string; name: string; hint: string }
+  | { type: "tool_output_delta"; id: string; name: string; stream: string; delta: string }
+  | {
+      type: "subagent_progress";
+      callId: string;
+      label: string;
+      agentType: string;
+      status: string;
+      tool: string;
+      toolCalls: number;
+      isolation: string;
+      error: string;
+    }
   | { type: "tool_result"; id: string; error: boolean; blocked: boolean; preflight: boolean; summary: string }
   | { type: "skill"; name: string; status: string }
   | { type: "route_decided"; identityId: string; identityName: string; routeId: string; pipelineId: string }
@@ -714,6 +726,50 @@ export async function compressSession(
   });
 }
 
+export type CheckpointFile = {
+  path: string;
+  existed: boolean;
+};
+
+export type RunCheckpoint = {
+  run_id: string;
+  created_at: string;
+  file_count: number;
+  files: CheckpointFile[];
+};
+
+export type RewindResult = {
+  rewound: boolean;
+  run_id: string | null;
+  restored_files: string[];
+  deleted_files: string[];
+  failed_files: string[];
+  reason: string | null;
+};
+
+export async function listCheckpoints(
+  baseUrl: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<RunCheckpoint[]> {
+  return request<RunCheckpoint[]>(baseUrl, `/api/agent/sessions/${encodeURIComponent(sessionId)}/checkpoints`, {
+    signal,
+  });
+}
+
+export async function rewindSession(
+  baseUrl: string,
+  sessionId: string,
+  runId?: string,
+  signal?: AbortSignal,
+): Promise<RewindResult> {
+  return request<RewindResult>(baseUrl, `/api/agent/sessions/${encodeURIComponent(sessionId)}/rewind`, {
+    method: "POST",
+    body: runId ? { run_id: runId } : {},
+    signal,
+  });
+}
+
 export async function updateSessionModel(
   baseUrl: string,
   sessionId: string,
@@ -1030,6 +1086,24 @@ const SSE_EVENT_DECODERS: Partial<Record<string, SseEventDecoder>> = {
     id: String(payload.id ?? ""),
     name: sanitizeUnknownText(payload.name) || "tool",
     hint: sanitizeUnknownText(payload.hint),
+  }),
+  tool_output_delta: (payload) => ({
+    type: "tool_output_delta",
+    id: String(payload.id ?? ""),
+    name: sanitizeUnknownText(payload.name) || "tool",
+    stream: terminalText(payload.stream) || "stdout",
+    delta: sanitizeUnknownText(payload.delta),
+  }),
+  subagent_progress: (payload) => ({
+    type: "subagent_progress",
+    callId: String(payload.call_id ?? ""),
+    label: terminalText(payload.label).slice(0, 120) || "sub-agent",
+    agentType: terminalText(payload.agent_type).slice(0, 64),
+    status: terminalText(payload.status).slice(0, 32),
+    tool: terminalText(payload.tool).slice(0, 64),
+    toolCalls: Math.max(0, Math.floor(finiteNumber(payload.tool_calls, 0))),
+    isolation: terminalText(payload.isolation).slice(0, 32) || "shared",
+    error: terminalText(payload.error).slice(0, 200),
   }),
   tool_result: (payload) => ({
     type: "tool_result",

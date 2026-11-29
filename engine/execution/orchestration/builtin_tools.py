@@ -47,14 +47,19 @@ class MemoryToolApi:
 
 
 def bind_snapshot_tools(services: RuntimeServices, session_id: str | None) -> None:
-    """Inject session-scoped snapshots into generic write/edit tool content."""
-    from engine.tool.snapshot import get_snapshot
+    """Inject session-scoped snapshots as fallback when no run snapshot context is active."""
+    from engine.tool.snapshot import current_snapshot_context, get_snapshot
 
     tracker = get_snapshot(session_id or "default").track
 
     def wrapper(func):
         async def execute_with_snapshot(**kwargs):
-            kwargs["_snapshot_tracker"] = tracker
+            # ToolRegistry._execute_registered already captures pre-write
+            # snapshots via record_pre_write_snapshot() whenever a run-scoped
+            # snapshot context is active; injecting _snapshot_tracker on top
+            # caused every write/edit to duplicate the backup file on disk.
+            if current_snapshot_context() is None:
+                kwargs["_snapshot_tracker"] = tracker
             result = func(**kwargs)
             return await result if inspect.isawaitable(result) else result
 
@@ -224,6 +229,7 @@ def bind_sub_agent_tool(services: RuntimeServices, agents_dir: Path) -> None:
                     agent_type=task["agent_type"],
                     prompt=task["prompt"],
                     label=task.get("label", ""),
+                    isolation=task.get("isolation"),
                 )
                 for task in tasks
             ],

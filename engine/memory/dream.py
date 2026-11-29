@@ -11,6 +11,7 @@ same facts with a second LLM pass and no new information.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -97,29 +98,29 @@ async def run_dream(
     """Sanitize the rendered memory files, then reclaim consumed event evidence."""
     report = DreamReport()
 
-    cleanup_recovery_error = _recover_dream_cleanup(memory_dir)
+    cleanup_recovery_error = await asyncio.to_thread(_recover_dream_cleanup, memory_dir)
     if cleanup_recovery_error:
         error = f"cleanup recovery: {cleanup_recovery_error}"
         report.errors.append(error)
-        _record_dream_failure(memory_dir, error)
+        await asyncio.to_thread(_record_dream_failure, memory_dir, error)
         logger.warning("dream cleanup recovery failed: %s", cleanup_recovery_error)
         return report
 
     try:
-        _sanitize_all_layers(memory_dir, report)
+        await asyncio.to_thread(_sanitize_all_layers, memory_dir, report)
     except Exception as exc:
         error = f"sanitation: {type(exc).__name__}: {exc}"
         report.errors.append(error)
-        _record_dream_failure(memory_dir, error)
+        await asyncio.to_thread(_record_dream_failure, memory_dir, error)
         logger.warning("dream sanitation failed", exc_info=True)
         return report
 
     try:
-        _cleanup_log(memory_dir, report)
+        await asyncio.to_thread(_cleanup_log, memory_dir, report)
     except Exception as exc:
         error = f"cleanup: {type(exc).__name__}: {exc}"
         report.errors.append(error)
-        _record_dream_failure(memory_dir, error)
+        await asyncio.to_thread(_record_dream_failure, memory_dir, error)
         logger.warning("dream evidence cleanup failed", exc_info=True)
 
     # Snapshots are taken on every accepted compile, every sanitize and both
@@ -127,10 +128,11 @@ async def run_dream(
     # the one low-frequency pass that can absorb a repack, and it runs whether
     # or not the cleanup above succeeded, because the objects are there either
     # way.
-    compact_snapshots(memory_dir.parent)
+    await asyncio.to_thread(compact_snapshots, memory_dir.parent)
 
     if not report.errors:
-        append_memory_history(
+        await asyncio.to_thread(
+            append_memory_history,
             memory_dir,
             target="dream",
             policy_version=_MEMORY_POLICY.version,

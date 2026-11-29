@@ -64,10 +64,7 @@ export function approvalTitle(approval: PendingApproval): string {
         ? "Run a host shell command with outbound network [NO OS SANDBOX]"
         : "Run a host shell command [NO OS SANDBOX]";
     }
-    if (
-      approval.scope?.kind === "sandbox_network" ||
-      (!approval.scope && approval.arguments.network === true)
-    ) {
+    if (approval.scope?.kind === "sandbox_network" || (!approval.scope && approval.arguments.network === true)) {
       return "Run a shell command with outbound network";
     }
     return "Run a shell command";
@@ -86,9 +83,7 @@ export function approvalDetails(approval: PendingApproval): ApprovalDetail[] {
         value: oneLine(detail.value),
       }))
     : (() => {
-        const entries = Object.entries(approval.arguments).filter(
-          ([, value]) => value !== undefined && value !== "",
-        );
+        const entries = Object.entries(approval.arguments).filter(([, value]) => value !== undefined && value !== "");
         const ordered = [...entries].sort(([left], [right]) => {
           const leftIndex = DETAIL_ORDER.indexOf(left);
           const rightIndex = DETAIL_ORDER.indexOf(right);

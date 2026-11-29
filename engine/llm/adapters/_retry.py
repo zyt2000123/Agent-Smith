@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import random
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
@@ -41,5 +42,10 @@ def retry_after_seconds(response: httpx.Response) -> float | None:
 
 
 async def wait_for_retry(attempt: int, retry_after: float | None = None) -> None:
-    delay = retry_after if retry_after is not None else float(2**attempt)
+    if retry_after is not None:
+        delay = retry_after
+    else:
+        # Equal jitter in [0.5 * base, 1.0 * base] spreads concurrent sub-agent
+        # retries across the backoff window instead of synchronizing 429 bursts.
+        delay = float(2**attempt) * random.uniform(0.5, 1.0)
     await asyncio.sleep(delay)

@@ -565,6 +565,8 @@ def test_linux_bwrap_live_containment(tmp_path: Path) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
     outside = tmp_path / "outside.txt"
+    host_secret = tmp_path / "host_secret.txt"
+    host_secret.write_text("HOST_TMP_SECRET=nope\n", encoding="utf-8")
     (ws / ".env").write_text("BWRAP_SECRET=nope\n", encoding="utf-8")
 
     env = LinuxBwrapEnvironment(workspace=ws)
@@ -572,11 +574,21 @@ def test_linux_bwrap_live_containment(tmp_path: Path) -> None:
     assert ok.exit_code == 0, ok.stderr or ok.error
     assert ok.stdout == "hi"
 
-    blocked_out = asyncio.run(
-        env.run_command(f"printf bad > '{outside}'", cwd=str(ws))
-    )
-    assert blocked_out.exit_code != 0
+    # /tmp is mounted as a private --tmpfs inside bwrap: sibling writes under
+    # pytest's /tmp dir stay ephemeral inside the namespace and must never leak
+    # onto the host, and pre-existing host /tmp files outside ws stay invisible.
+    asyncio.run(env.run_command(f"printf bad > '{outside}'", cwd=str(ws)))
     assert not outside.exists()
+
+    blocked_host_tmp = asyncio.run(env.run_command(f"cat '{host_secret}'", cwd=str(ws)))
+    assert blocked_host_tmp.exit_code != 0
+    assert "HOST_TMP_SECRET" not in blocked_host_tmp.stdout
+
+    # Read-only OS mounts outside the workspace must reject writes outright.
+    blocked_ro = asyncio.run(
+        env.run_command("printf bad > /etc/smith_bwrap_escape_test", cwd=str(ws))
+    )
+    assert blocked_ro.exit_code != 0
 
     blocked_env = asyncio.run(env.run_command("cat .env", cwd=str(ws)))
     assert blocked_env.exit_code != 0

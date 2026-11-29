@@ -12,8 +12,33 @@ import asyncio
 import os
 import signal
 import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
+
+OutputDeltaCallback = Callable[[str, str], None]
+
+_OUTPUT_DELTA_CALLBACK: ContextVar[OutputDeltaCallback | None] = ContextVar(
+    "agent_smith_sandbox_output_delta",
+    default=None,
+)
+
+
+@contextmanager
+def use_output_delta_callback(callback: OutputDeltaCallback | None) -> Iterator[None]:
+    """Bind an incremental stdout/stderr chunk callback for commands in this task."""
+    token = _OUTPUT_DELTA_CALLBACK.set(callback)
+    try:
+        yield
+    finally:
+        _OUTPUT_DELTA_CALLBACK.reset(token)
+
+
+def get_output_delta_callback() -> OutputDeltaCallback | None:
+    """Return the active incremental output callback for the current task, if any."""
+    return _OUTPUT_DELTA_CALLBACK.get()
 
 _OFFLINE_ERROR_RE = re.compile(
     r"(?i)("
@@ -138,7 +163,11 @@ class _StreamBuffer:
 
 
 async def _read_limited(
-    stream: asyncio.StreamReader, buffer: _StreamBuffer | None = None
+    stream: asyncio.StreamReader,
+    buffer: _StreamBuffer | None = None,
+    *,
+    stream_name: str = "stdout",
+    on_chunk: OutputDeltaCallback | None = None,
 ) -> tuple[bytes, int]:
     """Read a stream to EOF, retaining at most ``MAX_OUTPUT`` bytes.
 
@@ -150,6 +179,11 @@ async def _read_limited(
     sink = buffer if buffer is not None else _StreamBuffer()
     while chunk := await stream.read(_STREAM_CHUNK_SIZE):
         sink.add(chunk)
+        if on_chunk is not None:
+            try:
+                on_chunk(stream_name, chunk.decode("utf-8", errors="replace"))
+            except Exception:
+                pass
     return sink.value()
 
 
@@ -277,8 +311,13 @@ class LocalExecutionEnvironment:
                 assert argv is not None
                 proc = await asyncio.create_subprocess_exec(*argv, **options)
             assert proc.stdout is not None and proc.stderr is not None
-            stdout_task = asyncio.create_task(_read_limited(proc.stdout, stdout_buffer))
-            stderr_task = asyncio.create_task(_read_limited(proc.stderr, stderr_buffer))
+            on_delta = _OUTPUT_DELTA_CALLBACK.get()
+            stdout_task = asyncio.create_task(
+                _read_limited(proc.stdout, stdout_buffer, stream_name="stdout", on_chunk=on_delta)
+            )
+            stderr_task = asyncio.create_task(
+                _read_limited(proc.stderr, stderr_buffer, stream_name="stderr", on_chunk=on_delta)
+            )
             await asyncio.wait_for(proc.wait(), timeout=timeout_seconds)
         except FileNotFoundError:
             binary = argv[0] if argv else str(command)

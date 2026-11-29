@@ -68,12 +68,17 @@ def _compute_cost_usd(
     output_tokens: int,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    input_excludes_cache: bool = False,
 ) -> float:
     p_in = float(price_entry.get("input", 0.0))
     p_out = float(price_entry.get("output", 0.0))
     p_cache_read = float(price_entry.get("cache_read", p_in))
     p_cache_write = float(price_entry.get("cache_write", p_in))
-    uncached_input = max(0, input_tokens - cache_read_tokens)
+    uncached_input = (
+        input_tokens
+        if input_excludes_cache
+        else max(0, input_tokens - cache_read_tokens)
+    )
     return (
         uncached_input * p_in
         + cache_read_tokens * p_cache_read
@@ -512,8 +517,22 @@ class TaskBudget:
                 normalized = normalize_usage(usage)
                 in_tok = normalized["input_tokens"]
                 out_tok = normalized["output_tokens"]
+                cache_read = normalized["cache_read_tokens"]
+                cache_write = normalized["cache_write_tokens"]
+                # Anthropic reports input_tokens *excluding* cache_read_input_tokens
+                # and cache_creation_input_tokens (and omits prompt_tokens/total_tokens).
+                anthropic_cache_shape = (
+                    "prompt_tokens" not in usage
+                    and (
+                        "cache_read_input_tokens" in usage
+                        or "cache_creation_input_tokens" in usage
+                    )
+                )
                 total_tok = normalized["total_tokens"]
-                charged = total_tok if total_tok > 0 else (in_tok + out_tok)
+                if anthropic_cache_shape and "total_tokens" not in usage:
+                    charged = in_tok + cache_read + cache_write + out_tok
+                else:
+                    charged = total_tok if total_tok > 0 else (in_tok + out_tok)
                 charged = max(0, charged)
 
                 is_estimated = estimated or (
@@ -521,7 +540,9 @@ class TaskBudget:
                 ) or bool(usage.get("estimated"))
 
                 self._spent_tokens += charged
-                self._input_tokens += in_tok
+                self._input_tokens += (
+                    in_tok + cache_read + cache_write if anthropic_cache_shape else in_tok
+                )
                 self._output_tokens += out_tok
                 if is_subagent:
                     self._subagent_tokens += charged
@@ -534,8 +555,9 @@ class TaskBudget:
                         price_entry,
                         input_tokens=in_tok,
                         output_tokens=out_tok,
-                        cache_read_tokens=normalized["cache_read_tokens"],
-                        cache_write_tokens=normalized["cache_write_tokens"],
+                        cache_read_tokens=cache_read,
+                        cache_write_tokens=cache_write,
+                        input_excludes_cache=anthropic_cache_shape,
                     )
                     self._spent_cost_usd += cost
                     self._has_priced_usage = True

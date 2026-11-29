@@ -1,6 +1,6 @@
 # 11 · Shell 终端 UI
 
-> **定位**：`shell/` 16.4k 行 TypeScript（含测试）——用 Ink/React 把终端当成渲染目标，消费 SSE 事件流，自动拉起并守护后端进程。
+> **定位**：`shell/` 12.6k 行非测试 TypeScript（含测试 19.5k 行）——用 Ink/React 把终端当成渲染目标，消费 SSE 事件流，支持主会话 + `/side` 双通道、中途 Steering、`smith doctor` 诊断与 HUD 预算监控，并自动拉起与守护后端进程。
 > **适合**：要改终端体验的人；想知道"为什么终端 UI 也需要 zustand 和 epoch"的人。
 
 ---
@@ -11,7 +11,7 @@
 |---|---|---|
 | **Ink** | `^7.1.1` | 把终端当 React 渲染目标 |
 | **React** | `^19.2.0` | 组件与状态 |
-| **zustand** | `^5.0.14` | 应用状态容器 |
+| **zustand** | `^5.0.14` | 应用状态容器（含 `main`/`side` 双通道切换） |
 | **marked** | `^18.0.7` | Markdown 解析 |
 | **shiki** | `4.3.1`（**精确锁定**） | 代码高亮 |
 | **string-width** | `^8.2.1` | 终端宽字符宽度计算 |
@@ -47,21 +47,22 @@
 
 | 文件 | 行数 | 职责 |
 |---|---|---|
-| `index.tsx` | 1299 | 根组件、`Static` 管理、面板切换 |
-| `bridge.ts` | 1103 | 前后端桥接：命令分发、流式消费、状态写入 |
-| `api.ts` | 1053 | HTTP 客户端、SSE 解析、鉴权头 |
-| `transcript-state.ts` | 668 | 会话记录的纯函数状态机 |
-| `transcript.tsx` | 659 | 会话记录渲染 |
-| `store.ts` | 496 | zustand store |
-| `hud.tsx` | 476 | 状态栏 |
-| `input.ts` | 475 | 输入处理与按键 |
+| `bridge.ts` | 1538 | 前后端桥接：命令分发（含 `/undo`）、`/side` 与 Steering 编排、流式消费、状态写入 |
+| `index.tsx` | 1375 | 根组件、`Static` 管理、面板切换 |
+| `api.ts` | 1417 | HTTP 客户端（含 checkpoints/rewind）、SSE 解析（27 类流事件，含 `tool_output_delta`/`subagent_progress`）、鉴权头 |
+| `store.ts` | 843 | zustand store（含 `main`/`side` 双通道快照与后台流更新） |
+| `transcript-state.ts` | 849 | 会话记录的纯函数状态机（含 `steering` / `elision` 块与工具/子 Agent 实时输出摘要） |
+| `transcript.tsx` | 692 | 会话记录渲染 |
+| `hud.tsx` | 608 | 状态栏与运行进度（含 `TaskBudget` 预算比与 `DroppedActionLedger` 提示） |
+| `input.ts` | 495 | 输入处理与按键（含 `Ctrl+\` 切换 `main`/`side`） |
+| `commands.ts` | 513 | 24 个斜杠面板命令 + `/skill`、`/queue`（含 `/undo`、`/side`、`/back`、`/promote`、`/doctor`） |
 | `dev-server.ts` | 473 | 后端进程生命周期 |
-| `commands.ts` | 418 | 20 个斜杠命令 |
 | `setup.ts` | 412 | 首次配置向导 |
 | `smith-ui-schema.ts` | 391 | 结构化 UI 的 schema 校验 |
-| `diff-block.tsx` | 371 | diff 渲染 |
+| `doctor.ts` | 316 | `smith doctor` CLI 与 `/doctor` TUI 诊断展示 |
 | `markdown-table.tsx` | 285 | 表格渲染 |
 | `token-panel.tsx` | 273 | Token 面板 |
+| `diff-parse.ts` / `diff-block.tsx` | 243 / 152 | 拆分为无 Ink 依赖的纯解析与 diff 视图渲染 |
 
 ```mermaid
 flowchart TD

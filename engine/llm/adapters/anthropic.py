@@ -18,6 +18,7 @@ import httpx
 from ..contracts import (
     ChatResponse,
     DEFAULT_CONTEXT_WINDOW,
+    LLMContextLengthError,
     LLMProviderConfig,
     LLMRequest,
     LLMResponseError,
@@ -25,7 +26,7 @@ from ..contracts import (
     ToolCallData,
 )
 from ..events import ProviderEvent, ProviderEventType, normalize_finish_reason
-from ._http import HTTPAdapterMixin, SSEStreamLimiter, stream_event_budget
+from ._http import HTTPAdapterMixin, SSEStreamLimiter, is_context_limit_text, stream_event_budget
 from ._retry import MAX_RETRIES, is_retryable_status, retry_after_seconds
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,7 @@ class AnthropicAdapter(HTTPAdapterMixin):
             served_model: str | None = None
             created_emitted = False
             pending_events: list[ProviderEvent] = []
+            active_thinking_blocks: dict[int, dict[str, Any]] = {}
 
             def commit_attempt() -> list[ProviderEvent]:
                 nonlocal created_emitted
@@ -156,9 +158,33 @@ class AnthropicAdapter(HTTPAdapterMixin):
 
                     if event_type == "content_block_start":
                         block = event.get("content_block")
-                        if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        if not isinstance(block, dict):
                             continue
                         index = event.get("index")
+                        block_index = index if isinstance(index, int) else 0
+                        block_type = block.get("type")
+                        if block_type == "thinking":
+                            initial_thinking = block.get("thinking")
+                            initial_sig = block.get("signature")
+                            active_thinking_blocks[block_index] = {
+                                "type": "thinking",
+                                "thinking": initial_thinking if isinstance(initial_thinking, str) else "",
+                                "signature": initial_sig if isinstance(initial_sig, str) else "",
+                            }
+                            continue
+                        if block_type == "redacted_thinking":
+                            data = block.get("data")
+                            if isinstance(data, str):
+                                for committed_event in commit_attempt():
+                                    yield committed_event
+                                saw_content_event = True
+                                active_thinking_blocks[block_index] = {
+                                    "type": "redacted_thinking",
+                                    "data": data,
+                                }
+                            continue
+                        if block_type != "tool_use":
+                            continue
                         tool_id = block.get("id")
                         tool_name = block.get("name")
                         if not isinstance(tool_id, str) or not isinstance(tool_name, str):
@@ -171,7 +197,7 @@ class AnthropicAdapter(HTTPAdapterMixin):
                         yield ProviderEvent(
                             ProviderEventType.FUNCTION_CALL_ARGUMENTS_DELTA,
                             {
-                                "index": index if isinstance(index, int) else 0,
+                                "index": block_index,
                                 "id": tool_id,
                                 "name": tool_name,
                             },
@@ -203,6 +229,12 @@ class AnthropicAdapter(HTTPAdapterMixin):
                         elif delta_type == "thinking_delta":
                             thinking = delta.get("thinking")
                             if isinstance(thinking, str) and thinking:
+                                entry = active_thinking_blocks.setdefault(
+                                    index,
+                                    {"type": "thinking", "thinking": "", "signature": ""},
+                                )
+                                if entry.get("type") == "thinking":
+                                    entry["thinking"] = str(entry.get("thinking", "")) + thinking
                                 for committed_event in commit_attempt():
                                     yield committed_event
                                 saw_content_event = True
@@ -210,6 +242,15 @@ class AnthropicAdapter(HTTPAdapterMixin):
                                     ProviderEventType.REASONING_DELTA,
                                     {"delta": thinking},
                                 )
+                        elif delta_type == "signature_delta":
+                            signature = delta.get("signature")
+                            if isinstance(signature, str) and signature:
+                                entry = active_thinking_blocks.setdefault(
+                                    index,
+                                    {"type": "thinking", "thinking": "", "signature": ""},
+                                )
+                                if entry.get("type") == "thinking":
+                                    entry["signature"] = str(entry.get("signature", "")) + signature
                         elif delta_type == "input_json_delta":
                             partial_json = delta.get("partial_json")
                             if isinstance(partial_json, str):
@@ -220,6 +261,20 @@ class AnthropicAdapter(HTTPAdapterMixin):
                                     ProviderEventType.FUNCTION_CALL_ARGUMENTS_DELTA,
                                     {"index": index, "arguments_delta": partial_json},
                                 )
+                        continue
+
+                    if event_type == "content_block_stop":
+                        index = event.get("index")
+                        block_index = index if isinstance(index, int) else 0
+                        completed_block = active_thinking_blocks.pop(block_index, None)
+                        if completed_block is not None:
+                            for committed_event in commit_attempt():
+                                yield committed_event
+                            saw_content_event = True
+                            yield ProviderEvent(
+                                ProviderEventType.THINKING_BLOCK,
+                                {"block": completed_block},
+                            )
                         continue
 
                     if event_type == "message_delta":
@@ -244,6 +299,17 @@ class AnthropicAdapter(HTTPAdapterMixin):
                         error_type = error.get("type") if isinstance(error, dict) else None
                         if not isinstance(error_type, str):
                             error_type = None
+                        error_msg = error.get("message") if isinstance(error, dict) else None
+                        # Classify context-length overflow internally without
+                        # ever surfacing provider error text in exceptions/logs.
+                        probe_text = " ".join(
+                            part for part in (error_type, error_msg) if isinstance(part, str)
+                        )
+                        if probe_text and is_context_limit_text(probe_text):
+                            raise LLMContextLengthError(
+                                "Anthropic stream request exceeds the selected model context window.",
+                                provider_code=error_type,
+                            )
                         # Only the short error ``type`` — an enum-like
                         # identifier — is surfaced.  The free-text ``message``
                         # is dropped because relays echo request content
@@ -330,8 +396,49 @@ class AnthropicAdapter(HTTPAdapterMixin):
 
             await self._wait_for_retry(attempt, retry_after)
 
+    @classmethod
+    def _build_system_blocks(
+        cls, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Split leading system messages into cached static and uncached transient blocks.
+
+        Engine-generated elision notices change as history is trimmed; keeping
+        them in a trailing uncached block avoids invalidating the cached
+        primary system prompt prefix on every compaction step.
+        """
+        static_parts: list[str] = []
+        transient_parts: list[str] = []
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") != "system":
+                break
+            text = cls._text_content(message.get("content"))
+            if not text:
+                continue
+            if (
+                text.startswith("[")
+                and "earlier messages were elided to fit the context window" in text
+            ):
+                transient_parts.append(text)
+            else:
+                static_parts.append(text)
+
+        blocks: list[dict[str, Any]] = []
+        if static_parts:
+            blocks.append({
+                "type": "text",
+                "text": "\n\n".join(static_parts),
+                "cache_control": {"type": "ephemeral"},
+            })
+        if transient_parts:
+            blocks.append({
+                "type": "text",
+                "text": "\n\n".join(transient_parts),
+            })
+        return blocks
+
     def _request_body(self, request: LLMRequest, *, stream: bool) -> dict[str, Any]:
-        system, messages = self._translate_messages(request.messages)
+        _system, messages = self._translate_messages(request.messages)
+        system_blocks = self._build_system_blocks(request.messages)
         effective_max_tokens = (
             min(self.max_output_tokens, request.max_tokens)
             if isinstance(request.max_tokens, int)
@@ -344,19 +451,11 @@ class AnthropicAdapter(HTTPAdapterMixin):
             "max_tokens": effective_max_tokens,
             "messages": self._with_cache_breakpoint(messages),
         }
-        if system:
+        if system_blocks:
             # Anthropic caches by byte prefix in render order (tools → system →
-            # messages), so one breakpoint on system covers the tool schemas as
-            # well.  A ReAct run resends both unchanged on every iteration.
-            # ponytail: the whole system prompt is one cached block, so a turn
-            # whose retrieval layers changed re-writes it. Splitting system into
-            # stable + retrieved blocks would hold the hit across turns too, but
-            # needs the assembler's stable/volatile boundary plumbed down here.
-            body["system"] = [{
-                "type": "text",
-                "text": system,
-                "cache_control": {"type": "ephemeral"},
-            }]
+            # messages), so the breakpoint on the static system block covers
+            # tool schemas too while leaving trailing elision notices uncached.
+            body["system"] = system_blocks
         if self.thinking:
             # Adaptive is the only on-mode on current Claude models: the model
             # decides per request how much to think.  Without this field those
@@ -364,7 +463,13 @@ class AnthropicAdapter(HTTPAdapterMixin):
             # adapter already parses unreachable.
             body["thinking"] = {"type": "adaptive"}
         if request.tools:
-            body["tools"] = self._translate_tools(request.tools)
+            translated_tools = self._translate_tools(request.tools)
+            if not system_blocks and translated_tools:
+                translated_tools[-1] = {
+                    **translated_tools[-1],
+                    "cache_control": {"type": "ephemeral"},
+                }
+            body["tools"] = translated_tools
         if stream:
             body["stream"] = True
         return body
@@ -374,12 +479,14 @@ class AnthropicAdapter(HTTPAdapterMixin):
         cls,
         messages: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """Mark the newest content block so the conversation prefix is cached.
+        """Mark the newest cacheable content block so the conversation prefix is cached.
 
         The ReAct loop resends the whole tool-result history on every iteration;
         with only the system breakpoint the transcript would be re-billed each
         time.  The caller's list is left alone because the same history object is
-        reused across requests.
+        reused across requests.  Anthropic forbids ``cache_control`` on
+        ``thinking`` / ``redacted_thinking`` blocks, so scan backwards for the
+        last cacheable block.
         """
         if not messages:
             return messages
@@ -387,7 +494,14 @@ class AnthropicAdapter(HTTPAdapterMixin):
         blocks = cls._content_blocks(last.get("content"))
         if not blocks:
             return messages
-        blocks[-1] = {**blocks[-1], "cache_control": {"type": "ephemeral"}}
+        target_idx = -1
+        for idx in range(len(blocks) - 1, -1, -1):
+            if blocks[idx].get("type") not in {"thinking", "redacted_thinking"}:
+                target_idx = idx
+                break
+        if target_idx < 0:
+            return messages
+        blocks[target_idx] = {**blocks[target_idx], "cache_control": {"type": "ephemeral"}}
         last["content"] = blocks
         return [*messages[:-1], last]
 
@@ -455,10 +569,38 @@ class AnthropicAdapter(HTTPAdapterMixin):
         tool_calls = message.get("tool_calls") or []
         if not isinstance(tool_calls, list):
             raise LLMResponseError("Assistant tool_calls must be a list.")
-        if not tool_calls:
+        raw_thinking_blocks = message.get("thinking_blocks") or []
+        thinking_blocks: list[dict[str, Any]] = []
+        if isinstance(raw_thinking_blocks, list):
+            for block in raw_thinking_blocks:
+                if not isinstance(block, dict):
+                    continue
+                block_type = block.get("type")
+                if block_type == "thinking":
+                    signature = block.get("signature")
+                    # Anthropic rejects replayed thinking blocks that lack a
+                    # non-empty cryptographic signature (e.g. interrupted stream).
+                    if not isinstance(signature, str) or not signature:
+                        continue
+                    thinking_blocks.append({
+                        "type": "thinking",
+                        "thinking": str(block.get("thinking", "")),
+                        "signature": signature,
+                    })
+                elif (
+                    block_type == "redacted_thinking"
+                    and isinstance(block.get("data"), str)
+                    and block["data"]
+                ):
+                    thinking_blocks.append({
+                        "type": "redacted_thinking",
+                        "data": block["data"],
+                    })
+
+        if not tool_calls and not thinking_blocks:
             return cls._copy_content(message.get("content"))
 
-        blocks = cls._content_blocks(message.get("content"))
+        blocks = [*thinking_blocks, *cls._content_blocks(message.get("content"))]
         for tool_call in tool_calls:
             if not isinstance(tool_call, dict):
                 raise LLMResponseError("Assistant tool call must be an object.")
@@ -591,6 +733,7 @@ class AnthropicAdapter(HTTPAdapterMixin):
 
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
+        thinking_blocks: list[dict[str, Any]] = []
         tool_calls: list[ToolCallData] = []
         for block in content:
             if not isinstance(block, dict):
@@ -604,6 +747,21 @@ class AnthropicAdapter(HTTPAdapterMixin):
                 thinking = block.get("thinking")
                 if isinstance(thinking, str):
                     reasoning_parts.append(thinking)
+                    stored: dict[str, Any] = {
+                        "type": "thinking",
+                        "thinking": thinking,
+                    }
+                    signature = block.get("signature")
+                    if isinstance(signature, str) and signature:
+                        stored["signature"] = signature
+                    thinking_blocks.append(stored)
+            elif block_type == "redacted_thinking":
+                data = block.get("data")
+                if isinstance(data, str):
+                    thinking_blocks.append({
+                        "type": "redacted_thinking",
+                        "data": data,
+                    })
             elif block_type == "tool_use":
                 tool_id = block.get("id")
                 name = block.get("name")
@@ -623,6 +781,7 @@ class AnthropicAdapter(HTTPAdapterMixin):
             finish_reason=normalize_finish_reason(raw_finish_reason),
             raw_finish_reason=raw_finish_reason if isinstance(raw_finish_reason, str) else None,
             model=served_model if isinstance(served_model, str) else "",
+            thinking_blocks=thinking_blocks,
         )
 
     @staticmethod

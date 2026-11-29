@@ -194,3 +194,50 @@ def test_ledger_redacts_embedded_secrets_before_persisting(tmp_path):
     assert "ghp_ABCDEFGHIJKLMNOPQRSTUV" not in replayed.result.content
     assert "pw1234567890" not in replayed.result.content
     assert "example.com" in replayed.result.content
+
+
+def test_ledger_prune_run_removes_only_target_run_and_is_wired_to_run_state_prune(tmp_path):
+    """Audit #15: RunStateStore.prune() must also clean up ToolExecutionLedger rows."""
+    import sqlite3
+    from engine.execution.orchestration.run_state import RunStateStore, RunStatus
+
+    store = RunStateStore(tmp_path)
+    store.create("run-old", agent_id="smith")
+    store.transition("run-old", RunStatus.RUNNING)
+    store.transition("run-old", RunStatus.COMPLETED)
+
+    store.create("run-keep", agent_id="smith")
+    store.transition("run-keep", RunStatus.RUNNING)
+    store.transition("run-keep", RunStatus.COMPLETED)
+
+    old_ledger = ToolExecutionLedger(tmp_path, "run-old")
+    old_ledger.begin(call_id="c1", tool_name="write_file", idempotency_key="k1")
+    old_ledger.finish(
+        call_id="c1",
+        idempotency_key="k1",
+        result=ToolResult(call_id="c1", content="ok"),
+    )
+
+    keep_ledger = ToolExecutionLedger(tmp_path, "run-keep")
+    keep_ledger.begin(call_id="c2", tool_name="write_file", idempotency_key="k2")
+    keep_ledger.finish(
+        call_id="c2",
+        idempotency_key="k2",
+        result=ToolResult(call_id="c2", content="ok"),
+    )
+
+    assert store.prune("run-old") is True
+
+    db_path = tmp_path / "runs" / "tool_executions.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        remaining_runs = [
+            row[0] for row in conn.execute("SELECT run_id FROM tool_executions").fetchall()
+        ]
+    finally:
+        conn.close()
+    assert remaining_runs == ["run-keep"]
+
+    # Direct prune_run on nonexistent profile dir is a clean no-op
+    assert ToolExecutionLedger.prune_run(tmp_path / "missing", "run-old") == 0
+

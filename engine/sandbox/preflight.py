@@ -172,7 +172,8 @@ def check_hardlinks(
                 "sandbox refuses files with hard links to a protected path "
                 f"({protected}): {aliases}"
             )
-        if link_count > len(items):
+        is_cache_only = all(is_cache for _, _, is_cache in items)
+        if link_count > len(items) and not is_cache_only:
             return (
                 "sandbox refuses files with hard links reaching outside the "
                 f"workspace: {aliases} (copy the file, or re-create it "

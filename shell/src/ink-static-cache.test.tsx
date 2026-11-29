@@ -85,6 +85,7 @@ async function copiesPerReprint(): Promise<number[]> {
   const instance = render(<Harness staticKey={0} tall={false} />, {
     stdout: stdout as unknown as NodeJS.WriteStream,
     stdin: fakeStdin(),
+    interactive: true,
     exitOnCtrlC: false,
     patchConsole: false,
   });

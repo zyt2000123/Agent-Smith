@@ -97,6 +97,8 @@ _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _HIGH_FREQUENCY_STREAM_EVENTS = frozenset({
     EventType.RAW_RESPONSE_EVENT,
     EventType.PROVISIONAL_TEXT_DELTA,
+    EventType.TOOL_OUTPUT_DELTA,
+    EventType.SUBAGENT_PROGRESS,
 })
 # Progress-only events: they move the two counters a status poll displays and
 # nothing else — never status, approval, current_skill or current_tool, the
@@ -709,6 +711,14 @@ class RunStateStore:
                 return False
             self._path(run_id).unlink(missing_ok=True)
             self._deferred.pop(run_id, None)
+            try:
+                from engine.tool.ledger import ToolExecutionLedger
+
+                ToolExecutionLedger.prune_run(self.root.parent, run_id)
+            except Exception:
+                # Best-effort cleanup: ledger pruning must never prevent run
+                # state retention from progressing.
+                pass
             return True
 
     def defer_event(self, run_id: str, event_type: str) -> None:

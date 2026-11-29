@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    name: Docs Links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check relative documentation links
+        run: python3 docs/check-links.py
+
+  engine:
+    name: Engine Tests & Replay Eval
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bubblewrap for Linux sandbox tests
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Run engine pytest suite (includes replay evals & architecture boundaries)
+        working-directory: engine
+        run: uv run --with pytest --with pytest-asyncio pytest
+      - name: Print deterministic replay eval scorecard
+        working-directory: engine
+        run: uv run python -m tests.eval.run_eval --mode replay
+
+  server:
+    name: Server Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Run server pytest suite
+        working-directory: server
+        run: uv run --with pytest --with pytest-asyncio pytest
+
+  shell:
+    name: Shell Lint, Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: shell/package-lock.json
+      - name: Install dependencies
+        working-directory: shell
+        run: npm ci
+      - name: Prepare ephemeral auth token for auth-dependent shell tests
+        run: |
+          mkdir -p -m 700 "$HOME/.agent-smith"
+          python3 -c 'import secrets, pathlib; p = pathlib.Path.home() / ".agent-smith" / "auth_token"; p.write_text(secrets.token_hex(32)); p.chmod(0o600)'
+      - name: Lint with Biome
+        working-directory: shell
+        run: npm run check
+      - name: Build TypeScript
+        working-directory: shell
+        run: npm run build
+      - name: Run shell test suite
+        working-directory: shell
+        run: npm test

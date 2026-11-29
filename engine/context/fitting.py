@@ -20,6 +20,7 @@ from .budget import (
 )
 from .compression import (
     _preserved_active_context,
+    compact_active_turn_rounds,
     compact_history,
     prune_tool_outputs,
     trim_conversation_for_context_limit,
@@ -184,11 +185,25 @@ async def fit_request(
 
     candidate = [dict(message) for message in original]
     actions: list[str] = []
-    pruned_chars = prune_tool_outputs(candidate)
-    if pruned_chars:
-        actions.append(f"pruned_tool_output_chars:{pruned_chars}")
+    pruned_chars = 0
+    # Preserve byte-immutable historical tool outputs while well inside the
+    # context budget so provider prompt caches stay warm across ReAct turns.
+    # Only prune when total tokens approach compaction_trigger or the active
+    # turn itself already exceeds safe_input_budget.
+    pre_prune_active = assess(_preserved_active_context(candidate))
+    if (
+        original_receipt.estimated_input_tokens >= budget.compaction_trigger
+        or pre_prune_active.estimated_input_tokens > budget.safe_input_budget
+    ):
+        pruned_chars = prune_tool_outputs(candidate)
+        if pruned_chars:
+            actions.append(f"pruned_tool_output_chars:{pruned_chars}")
 
-    active_receipt = assess(_preserved_active_context(candidate))
+    active_receipt = (
+        assess(_preserved_active_context(candidate))
+        if actions
+        else pre_prune_active
+    )
     if active_receipt.estimated_input_tokens > budget.safe_input_budget:
         # Try shrinking or dropping transient elision notes before declaring
         # the active request unfit.
@@ -206,6 +221,24 @@ async def fit_request(
                 actions.append("elision_note_dropped")
                 active_receipt = assess(_preserved_active_context(candidate))
     if active_receipt.estimated_input_tokens > budget.safe_input_budget:
+        # Fold oldest intermediate tool rounds within a long active turn before
+        # rejecting the request; a single oversized user turn is untouched.
+        active_message_budget = max(
+            1,
+            budget.safe_input_budget - estimate_tool_schema_tokens(tools) - 32,
+        )
+        compacted_active, active_changed = compact_active_turn_rounds(
+            candidate,
+            token_budget=active_message_budget,
+            ledger=ledger,
+            call_outcomes=call_outcomes,
+            tool_definitions=tool_definitions,
+        )
+        if active_changed:
+            candidate = compacted_active
+            actions.append("active_turn_rounds_compacted")
+            active_receipt = assess(_preserved_active_context(candidate))
+    if active_receipt.estimated_input_tokens > budget.safe_input_budget:
         return result(
             ContextFitStatus.UNFIT_REQUEST,
             candidate,
@@ -214,10 +247,11 @@ async def fit_request(
         )
 
     receipt = assess(candidate)
+    mutated_before_model_compaction = bool(actions)
 
     if receipt.estimated_input_tokens < budget.compaction_trigger:
         return result(
-            ContextFitStatus.COMPACTED if actions else ContextFitStatus.FIT,
+            ContextFitStatus.COMPACTED if mutated_before_model_compaction else ContextFitStatus.FIT,
             candidate,
             receipt,
             actions,
@@ -254,7 +288,7 @@ async def fit_request(
     receipt = assess(candidate)
     if receipt.estimated_input_tokens <= budget.safe_input_budget:
         return result(
-            ContextFitStatus.COMPACTED if pruned_chars else ContextFitStatus.FIT,
+            ContextFitStatus.COMPACTED if (pruned_chars or mutated_before_model_compaction) else ContextFitStatus.FIT,
             candidate,
             receipt,
             actions,
@@ -262,12 +296,10 @@ async def fit_request(
 
     # Reserve the exact non-message portions, then make the remaining history
     # fit that message budget. Re-assessment below is the hard postcondition.
-    # Deterministic recovery may insert a compacted-history user/assistant
-    # pair ahead of the active request. Reserve framing for that complete
-    # shape, otherwise an apparently fitting message payload can still exceed
-    # the provider budget after protocol overhead is added back.
-    recovery_message_count = len(_preserved_active_context(candidate)) + 2
-    protocol_reserve = 32 + 4 * recovery_message_count + 8 * len(tools or ())
+    # estimate_messages_tokens already includes per-message framing (+4/msg) and
+    # estimate_tool_schema_tokens already includes per-tool framing (+8/tool),
+    # so only the fixed 32-token request envelope is reserved here.
+    protocol_reserve = 32
     message_budget = max(
         1,
         budget.safe_input_budget
@@ -321,7 +353,9 @@ def _receipt_for(
 ) -> ContextReceipt:
     tool_schema_tokens = estimate_tool_schema_tokens(tools)
     message_tokens = estimate_messages_tokens(messages)
-    protocol_tokens = 32 + 4 * len(messages) + 8 * len(tools or ())
+    # Per-message (+4) and per-tool (+8) framing are already accounted for by
+    # estimate_messages_tokens and estimate_tool_schema_tokens respectively.
+    protocol_tokens = 32
     total = message_tokens + tool_schema_tokens + protocol_tokens
     return ContextReceipt(
         message_tokens=message_tokens,

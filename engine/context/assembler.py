@@ -545,6 +545,8 @@ class PromptAssembler:
         stable: list[PromptLayer] = []
         for layer in layers:
             if PromptAssembler._is_volatile_layer(layer):
+                if not layer.content.strip():
+                    continue
                 break
             stable.append(layer)
         return tuple(stable)

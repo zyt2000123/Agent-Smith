@@ -53,6 +53,8 @@ _MAX_DEPTH = 4
 _DEFERRED_SYNC_EVENTS = {
     EventType.RAW_RESPONSE_EVENT,
     EventType.PROVISIONAL_TEXT_DELTA,
+    EventType.TOOL_OUTPUT_DELTA,
+    EventType.SUBAGENT_PROGRESS,
     # Per-iteration progress records.  An fsync per event ran inline on the SSE
     # delivery path, so a tool-heavy turn paid hundreds of them; these
     # carry no resume or approval decision, and ``seal`` fsyncs the whole log
@@ -146,7 +148,13 @@ class TraceStore:
 
     def seal(self, run_id: str) -> dict:
         """Anchor the chain head so a later rollback of this run is detected."""
-        return self._chain(run_id).seal()
+        chain = self._chains.pop(run_id, None)
+        if chain is None:
+            chain = HashChainLog(
+                self._path(run_id),
+                namespace=self._CHAIN_NAMESPACE,
+            )
+        return chain.seal()
 
     def reopen(self, run_id: str) -> None:
         """Drop a stale anchor so a resumed run's chain stays verifiable.
@@ -159,7 +167,13 @@ class TraceStore:
 
     def verify(self, run_id: str) -> ChainVerification:
         """Walk this run's chain and report the first integrity failure."""
-        return self._chain(run_id).verify()
+        chain = self._chains.get(run_id)
+        if chain is None:
+            chain = HashChainLog(
+                self._path(run_id),
+                namespace=self._CHAIN_NAMESPACE,
+            )
+        return chain.verify()
 
     def read(self, run_id: str, *, limit: int | None = None) -> list[dict[str, Any]]:
         path = self._path(run_id)

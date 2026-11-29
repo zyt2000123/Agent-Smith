@@ -227,9 +227,11 @@ cd engine && uv run --with pytest --with pytest-asyncio pytest tests/execution/t
 
 **不该委派的**：需要本对话上下文的工作（子 Agent 看不到）；一次简单查找（启动开销不划算）；任何需要用户交互的事（子 Agent 问不了）。
 
-**并行任务的文件范围必须不相交**。并发编辑是后写覆盖先写，而且**没有任何机制会发现这次冲突**。工具描述里明写了这条（`sub_agent.py:24`），但真正保证它的是父 Agent 写简报时的划分——要么给每个任务不相交的范围，要么分成多次调用。
+**并行写入与 `isolation: worktree` 写隔离**。默认 `isolation: shared` 下并行任务共享主工作目录，父 Agent 必须为它们划分不相交的文件范围。如果需要在隔离副本中修改并检查 diff，可在任务参数（或类型 YAML）中声明 `isolation: "worktree"`：`runner.py` 会基于当前 git 仓库创建 detached `git worktree`，将 `ScopedToolRegistry` 与派生 `ToolGuard`（含独立 `FileGuard`）绑定到该临时目录，执行完毕后把 `git status --short` + `git diff` 摘要写入 `SubAgentOutcome.worktree_diff` 并随报告返回，并在 `finally` 中自动清理 worktree，保证主工作区零污染。
 
-**简报要能独立成立**。子 Agent 的对话只有两条消息：一条 system（类型提示词 + 工具清单 + 报告契约）和一条 user（你的简报）——`runner.py:124`。父对话里的任何事实，不重述就不存在。
+**实时进度观测（`SUBAGENT_PROGRESS`）**。子 Agent 仍不向父对话泄露完整工具转录，但在执行过程中会通过 `use_subagent_progress_callback` 向上层 ReAct 流推送结构化 `SUBAGENT_PROGRESS` 事件（`started` / `tool_call` / `completed` / `failed`），让终端 UI 实时呈现每个子任务的执行进度。
+
+**简报要能独立成立**。子 Agent 的对话只有两条消息：一条 system（类型提示词 + 工具清单 + 报告契约）和一条 user（你的简报）——`runner.py`。父对话里的任何事实，不重述就不存在。
 
 ## 自测题
 

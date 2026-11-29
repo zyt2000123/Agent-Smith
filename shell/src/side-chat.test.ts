@@ -145,10 +145,14 @@ test("/promote elevates side chat to main channel and clears background side sta
     assert.equal(store.getState().activeChannel, "side");
 
     // Ctrl+\ toggles back to main and again to side
-    const toggledToMain = handleChannelToggle("\\", { ctrl: true } as never, {
-      bridge,
-      getState: () => store.getState(),
-    } as never);
+    const toggledToMain = handleChannelToggle(
+      "\\",
+      { ctrl: true } as never,
+      {
+        bridge,
+        getState: () => store.getState(),
+      } as never,
+    );
     assert.equal(toggledToMain, true);
     assert.equal(store.getState().activeChannel, "main");
 
@@ -161,7 +165,10 @@ test("/promote elevates side chat to main channel and clears background side sta
     assert.equal(store.getState().currentSession?.id, "side-42");
     assert.equal(store.getState().currentSession?.title, "Promoted Architecture");
     assert.equal(store.getState().backgroundChannel, null);
-    assert.equal(store.getState().sessions.some((s) => s.id === "side-42"), true);
+    assert.equal(
+      store.getState().sessions.some((s) => s.id === "side-42"),
+      true,
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

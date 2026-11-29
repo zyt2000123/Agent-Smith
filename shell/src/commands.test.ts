@@ -25,7 +25,11 @@ function skill(name: string) {
 test("slash filtering exposes one resume command", () => {
   const items = filterSlash(buildSlashItems(), "/");
 
-  assert.equal(items.length, 23);
+  assert.equal(items.length, 24);
+  assert.equal(
+    items.some((item) => item.command === "/undo"),
+    true,
+  );
   assert.equal(
     items.some((item) => item.command === "/doctor"),
     true,

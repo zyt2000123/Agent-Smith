@@ -102,23 +102,18 @@ test("servers without the failure fields keep their old labels", () => {
 // ── Single-turn TaskBudget & Context Elision HUD ──
 
 test("buildRunProgressParts renders three-dimensional budget progress and warning/error colors", () => {
-  const parts = buildRunProgressParts(
-    1_000,
-    { input_tokens: 0, output_tokens: 0, total_tokens: 48_200 },
-    75_000,
-    {
-      tokens_used: 48_200,
-      tokens_limit: 400_000,
-      subagent_tokens: 12_400,
-      estimated_tokens: 0,
-      wall_seconds: 74,
-      wall_limit: 600,
-      cost_usd: 1.7,
-      cost_limit: 2.0,
-      cost_unpriced: false,
-      exhausted_dimension: null,
-    },
-  );
+  const parts = buildRunProgressParts(1_000, { input_tokens: 0, output_tokens: 0, total_tokens: 48_200 }, 75_000, {
+    tokens_used: 48_200,
+    tokens_limit: 400_000,
+    subagent_tokens: 12_400,
+    estimated_tokens: 0,
+    wall_seconds: 74,
+    wall_limit: 600,
+    cost_usd: 1.7,
+    cost_limit: 2.0,
+    cost_unpriced: false,
+    exhausted_dimension: null,
+  });
   const rendered = parts.map((part) => part.text).join("");
   assert.equal(rendered, "  working (1m 14s/10m · ↓ 48.2k/400.0k tok (sub 12.4k) · $1.70/$2.00)");
   // Cost is 85% of $2.00 -> WARNING color.

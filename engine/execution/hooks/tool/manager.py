@@ -24,10 +24,39 @@ class HookRegistry:
     管理所有已注册的 Hook，提供统一的执行接口。
     """
 
-    def __init__(self) -> None:
+    DEFAULT_TIMEOUT_SECONDS: float = 30.0
+
+    def __init__(self, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> None:
         self._pre_hooks: dict[str, PreToolHook] = {}
         self._post_hooks: dict[str, PostToolHook] = {}
         self._stop_hooks: dict[str, StopHook] = {}
+        self._timeout_seconds: float = timeout_seconds
+
+    def _effective_timeout(
+        self,
+        override: float | None = None,
+        *,
+        clamp_to_budget: bool = True,
+    ) -> float | None:
+        timeout = self._timeout_seconds if override is None else override
+        if timeout <= 0:
+            timeout_opt: float | None = None
+        else:
+            timeout_opt = float(timeout)
+        if clamp_to_budget:
+            from engine.execution.task_budget import current_task_budget
+
+            active_budget = current_task_budget()
+            if active_budget is not None:
+                remaining = active_budget.remaining_wall_seconds()
+                if remaining is not None:
+                    clamped = max(0.05, remaining)
+                    timeout_opt = (
+                        clamped
+                        if timeout_opt is None
+                        else min(timeout_opt, clamped)
+                    )
+        return timeout_opt
 
     def register_pre_hook(self, hook: PreToolHook) -> None:
         """注册 Pre Hook"""
@@ -66,7 +95,9 @@ class HookRegistry:
         self,
         tool_name: str,
         tool_input: dict[str, Any],
-        enabled_hook_ids: list[str] | None = None
+        enabled_hook_ids: list[str] | None = None,
+        *,
+        timeout_seconds: float | None = None,
     ) -> tuple[bool, str | None]:
         """执行所有已启用的 Pre Hook
 
@@ -76,6 +107,7 @@ class HookRegistry:
             tool_name: 工具名称
             tool_input: 工具输入参数
             enabled_hook_ids: 启用的 Hook ID 列表，None 表示所有已注册的 Hook
+            timeout_seconds: 可选单次超时覆盖（秒）
 
         Returns:
             (allowed, denial_reason)
@@ -95,8 +127,10 @@ class HookRegistry:
         sorted_hooks = sorted(hooks, key=lambda h: h.priority)
 
         for hook in sorted_hooks:
+            effective = self._effective_timeout(timeout_seconds, clamp_to_budget=True)
             try:
-                allowed, reason = await hook.check(tool_name, tool_input)
+                async with asyncio.timeout(effective):
+                    allowed, reason = await hook.check(tool_name, tool_input)
                 if not allowed:
                     logger.info(
                         "Pre hook %s blocked tool %s: %s",
@@ -105,6 +139,14 @@ class HookRegistry:
                         reason
                     )
                     return False, f"[{hook.id}] {reason}"
+            except TimeoutError:
+                logger.warning(
+                    "Pre hook %s timed out after %.2fs for tool %s; continuing",
+                    hook.id,
+                    effective or 0.0,
+                    tool_name,
+                )
+                continue
             except Exception as e:
                 logger.error(
                     "Pre hook %s failed: %s",
@@ -122,7 +164,9 @@ class HookRegistry:
         tool_name: str,
         tool_input: dict[str, Any],
         tool_output: Any,
-        enabled_hook_ids: list[str] | None = None
+        enabled_hook_ids: list[str] | None = None,
+        *,
+        timeout_seconds: float | None = None,
     ) -> list[str]:
         """执行所有已启用的 Post Hook
 
@@ -131,6 +175,7 @@ class HookRegistry:
             tool_input: 工具输入参数
             tool_output: 工具执行结果
             enabled_hook_ids: 启用的 Hook ID 列表，None 表示所有已注册的 Hook
+            timeout_seconds: 可选单次超时覆盖（秒）
 
         Returns:
             warnings: 所有 Hook 返回的警告信息合集
@@ -148,6 +193,7 @@ class HookRegistry:
         async_tasks: list[asyncio.Task] = []
 
         for hook in hooks:
+            effective = self._effective_timeout(timeout_seconds, clamp_to_budget=True)
             try:
                 if hook.async_execution:
                     # 异步执行：不阻塞本轮工具调用返回，但必须保留任务引用并
@@ -155,14 +201,26 @@ class HookRegistry:
                     # destroyed but it is pending"），或等待中的子进程被孤儿化。
                     task = asyncio.create_task(
                         self._run_post_hook_async(
-                            hook, tool_name, tool_input, tool_output
+                            hook,
+                            tool_name,
+                            tool_input,
+                            tool_output,
+                            timeout_seconds=effective,
                         )
                     )
                     async_tasks.append(task)
                 else:
                     # 同步执行
-                    warnings = await hook.check(tool_name, tool_input, tool_output)
+                    async with asyncio.timeout(effective):
+                        warnings = await hook.check(tool_name, tool_input, tool_output)
                     all_warnings.extend(warnings)
+            except TimeoutError:
+                logger.warning(
+                    "Post hook %s timed out after %.2fs for tool %s; continuing",
+                    hook.id,
+                    effective or 0.0,
+                    tool_name,
+                )
             except Exception as e:
                 logger.error(
                     "Post hook %s failed: %s",
@@ -194,11 +252,14 @@ class HookRegistry:
         hook: PostToolHook,
         tool_name: str,
         tool_input: dict[str, Any],
-        tool_output: Any
+        tool_output: Any,
+        *,
+        timeout_seconds: float | None = None,
     ) -> list[str]:
         """异步执行 Post Hook（在后台）"""
         try:
-            warnings = await hook.check(tool_name, tool_input, tool_output)
+            async with asyncio.timeout(timeout_seconds):
+                warnings = await hook.check(tool_name, tool_input, tool_output)
             if warnings:
                 logger.info(
                     "Post hook %s (async) generated warnings: %s",
@@ -206,6 +267,14 @@ class HookRegistry:
                     warnings
                 )
             return warnings
+        except TimeoutError:
+            logger.warning(
+                "Async post hook %s timed out after %.2fs for tool %s",
+                hook.id,
+                timeout_seconds or 0.0,
+                tool_name,
+            )
+            return []
         except Exception as e:
             logger.error(
                 "Async post hook %s failed: %s",
@@ -219,7 +288,9 @@ class HookRegistry:
         self,
         session_id: str,
         session_context: dict[str, Any],
-        enabled_hook_ids: list[str] | None = None
+        enabled_hook_ids: list[str] | None = None,
+        *,
+        timeout_seconds: float | None = None,
     ) -> None:
         """执行所有已启用的 Stop Hook
 
@@ -227,6 +298,7 @@ class HookRegistry:
             session_id: 会话 ID
             session_context: 会话上下文
             enabled_hook_ids: 启用的 Hook ID 列表，None 表示所有已注册的 Hook
+            timeout_seconds: 可选单次超时覆盖（秒）
         """
         if enabled_hook_ids is None:
             hooks = [h for h in self._stop_hooks.values() if h.enabled]
@@ -238,6 +310,7 @@ class HookRegistry:
             ]
 
         async_tasks: list[asyncio.Task] = []
+        effective = self._effective_timeout(timeout_seconds, clamp_to_budget=False)
 
         for hook in hooks:
             try:
@@ -246,14 +319,24 @@ class HookRegistry:
                     # 销毁或等待中的子进程被孤儿化。
                     task = asyncio.create_task(
                         self._run_stop_hook_async(
-                            hook, session_id, session_context
+                            hook,
+                            session_id,
+                            session_context,
+                            timeout_seconds=effective,
                         )
                     )
                     async_tasks.append(task)
                 else:
                     # 同步执行
-                    await hook.run(session_id, session_context)
+                    async with asyncio.timeout(effective):
+                        await hook.run(session_id, session_context)
                     logger.debug("Stop hook %s completed", hook.id)
+            except TimeoutError:
+                logger.warning(
+                    "Stop hook %s timed out after %.2fs",
+                    hook.id,
+                    effective or 0.0,
+                )
             except Exception as e:
                 logger.error(
                     "Stop hook %s failed: %s",
@@ -279,12 +362,21 @@ class HookRegistry:
         self,
         hook: StopHook,
         session_id: str,
-        session_context: dict[str, Any]
+        session_context: dict[str, Any],
+        *,
+        timeout_seconds: float | None = None,
     ) -> None:
         """异步执行 Stop Hook（在后台）"""
         try:
-            await hook.run(session_id, session_context)
+            async with asyncio.timeout(timeout_seconds):
+                await hook.run(session_id, session_context)
             logger.debug("Async stop hook %s completed", hook.id)
+        except TimeoutError:
+            logger.warning(
+                "Async stop hook %s timed out after %.2fs",
+                hook.id,
+                timeout_seconds or 0.0,
+            )
         except Exception as e:
             logger.error(
                 "Async stop hook %s failed: %s",

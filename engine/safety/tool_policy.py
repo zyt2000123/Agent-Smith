@@ -110,6 +110,9 @@ class _FactGateAdapter:
     def begin_round(self) -> None:
         self._gate.begin_round()
 
+    def record_tool_success(self, call: ToolCall) -> None:
+        self._gate.record_read(call)
+
 
 class ToolPolicy:
     """Single policy gateway used before any runtime tool execution.
@@ -200,3 +203,10 @@ class ToolPolicy:
         for checker in self._checkers:
             if hasattr(checker, "begin_round"):
                 checker.begin_round()
+
+    def record_tool_success(self, call: ToolCall) -> None:
+        """Notify stateful policy checkers (e.g. FactGate) after a tool succeeds."""
+        for checker in self._checkers:
+            record = getattr(checker, "record_tool_success", None)
+            if callable(record):
+                record(call)

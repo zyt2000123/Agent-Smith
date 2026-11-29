@@ -99,3 +99,29 @@ class SteerOut(BaseModel):
     run_id: str | None = None
     steer_id: str | None = None
     pending_count: int = 0
+
+
+class CheckpointFileOut(BaseModel):
+    path: str
+    existed: bool
+
+
+class RunCheckpointOut(BaseModel):
+    run_id: str
+    created_at: str
+    file_count: int
+    files: list[CheckpointFileOut] = Field(default_factory=list)
+
+
+class RewindRequest(BaseModel):
+    run_id: str | None = None
+
+
+class RewindOut(BaseModel):
+    rewound: bool
+    run_id: str | None = None
+    restored_files: list[str] = Field(default_factory=list)
+    deleted_files: list[str] = Field(default_factory=list)
+    failed_files: list[str] = Field(default_factory=list)
+    reason: str | None = None
+

@@ -29,6 +29,7 @@ const HELP_TEXT = [
   "- `/init` — create a project .smith/SMITH.md instruction template",
   "- `/clear` — delete the current session and start fresh",
   "- `/compress` — summarize and persist the active session context",
+  "- `/undo [list|<run-id>]` — list file checkpoints or rewind the latest run's file changes",
   "- `/model` — discover relay models and configure the primary or review model",
   "- `/config [advanced]` — edit essential or routed LLM config",
   "- `/sessions` — recent sessions",
@@ -87,6 +88,13 @@ export function buildSlashItems(): SlashItem[] {
       title: "/compress",
       command: "/compress",
       description: "Persist a context summary for this session.",
+      category: "Commands",
+    },
+    {
+      id: "undo",
+      title: "/undo",
+      command: "/undo",
+      description: "List file checkpoints or rewind a run's file changes.",
       category: "Commands",
     },
     {
@@ -394,6 +402,18 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
   },
   "/compress": async (_args, context) => {
     await context.bridge.compressCurrentSession();
+  },
+  "/undo": async (args, context) => {
+    if (args.length > 1) {
+      context.getState().set({ statusLine: "Usage: /undo [list|<run-id>]" });
+      return;
+    }
+    const target = args[0]?.trim();
+    if (target === "list" || target === "ls") {
+      await context.bridge.listSessionCheckpoints();
+      return;
+    }
+    await context.bridge.rewindCurrentSession(target || undefined);
   },
   "/sessions": (_args, context) => {
     const state = context.getState();

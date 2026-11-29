@@ -19,6 +19,7 @@ class ProviderEventType(str, Enum):
     RESPONSE_CREATED = "response.created"
     OUTPUT_TEXT_DELTA = "response.output_text.delta"
     REASONING_DELTA = "response.reasoning.delta"
+    THINKING_BLOCK = "response.thinking_block"
     FUNCTION_CALL_ARGUMENTS_DELTA = "response.function_call_arguments.delta"
     USAGE = "response.usage"
     RESPONSE_COMPLETED = "response.completed"

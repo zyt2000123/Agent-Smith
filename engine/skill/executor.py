@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Coroutine, TypeVar
 
 from engine.context.assembler import (
@@ -30,6 +31,22 @@ WORKFLOW_HANDOFF_TOKEN_BUDGET = 2_000
 WORKFLOW_SKILL_TOKEN_BUDGET = 8_000
 
 
+def _fn_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 # A text-returning execute_skill() used to sit here, taking an injected
 # react_loop_fn.  pipeline.py only ever calls the two event-stream entries
 # below, and the adapter its parameter expected no longer exists in production
@@ -48,6 +65,7 @@ async def execute_skill_events(
     *,
     react_event_loop_fn: Callable[..., AsyncGenerator[EventT, None]] | None = None,
     prefix_cache_key: str | None = None,
+    hook_registry: Any | None = None,
 ) -> AsyncGenerator[EventT, None]:
     """Run a skill through the canonical event stream instead of a text adapter.
 
@@ -60,6 +78,11 @@ async def execute_skill_events(
             "react_event_loop_fn is required — caller must inject the react event loop implementation"
         )
     conversation = _skill_conversation(skill, messages, context)
+    extra_kwargs: dict[str, Any] = {}
+    if hook_registry is not None and _fn_accepts_kwarg(
+        react_event_loop_fn, "hook_registry"
+    ):
+        extra_kwargs["hook_registry"] = hook_registry
     async for event in react_event_loop_fn(
         llm,
         conversation,
@@ -68,6 +91,7 @@ async def execute_skill_events(
         max_iters,
         provisional_lifecycle=provisional_lifecycle,
         prefix_cache_key=prefix_cache_key,
+        **extra_kwargs,
     ):
         yield event
 
@@ -86,6 +110,7 @@ async def execute_react_fallback_events(
     *,
     react_event_loop_fn: Callable[..., AsyncGenerator[EventT, None]] | None = None,
     prefix_cache_key: str | None = None,
+    hook_registry: Any | None = None,
 ) -> AsyncGenerator[EventT, None]:
     """Run the current pipeline node with generic ReAct after its Skill fails.
 
@@ -105,6 +130,11 @@ async def execute_react_fallback_events(
         messages,
         context,
     )
+    extra_kwargs: dict[str, Any] = {}
+    if hook_registry is not None and _fn_accepts_kwarg(
+        react_event_loop_fn, "hook_registry"
+    ):
+        extra_kwargs["hook_registry"] = hook_registry
     async for event in react_event_loop_fn(
         llm,
         conversation,
@@ -113,6 +143,7 @@ async def execute_react_fallback_events(
         max_iters,
         provisional_lifecycle=provisional_lifecycle,
         prefix_cache_key=prefix_cache_key,
+        **extra_kwargs,
     ):
         yield event
 

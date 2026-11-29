@@ -9,7 +9,11 @@ from typing import AsyncGenerator
 from engine.execution.events import EventType, ExecutionEvent
 from engine.execution.hooks import HookRegistry
 from engine.execution.pipeline.backtrack import FailureLoopGuard
-from engine.execution.pipeline.pipeline import CTX_PROVISIONAL_OUTPUTS, run_pipeline
+from engine.execution.pipeline.pipeline import (
+    CTX_ACCUMULATED_STEERS,
+    CTX_PROVISIONAL_OUTPUTS,
+    run_pipeline,
+)
 from engine.execution.pipeline.pipeline_context import (
     CTX_AGENT_ID,
     CTX_CHAIN_REQUEST,
@@ -80,6 +84,7 @@ async def run_agent_stream(
             history=history,
             execution_context=execution_context,
             prefix_cache_key=prefix_cache_key,
+            hook_registry=hook_registry,
         ):
             yield event
         return
@@ -139,6 +144,7 @@ async def run_agent_stream(
         start_node_idx=start_node_idx,
         disabled_skill_names=disabled_skill_names,
         prefix_cache_key=prefix_cache_key,
+        hook_registry=hook_registry,
     ):
         yield event
 
@@ -263,6 +269,8 @@ def _apply_session_checkpoint(
             # P6: carry the provisional-streaming ledger so the resumed run does
             # not re-render text that was already streamed before the pause.
             restored[CTX_PROVISIONAL_OUTPUTS] = dict(checkpoint.provisional_outputs)
+            if checkpoint.accumulated_steers:
+                restored[CTX_ACCUMULATED_STEERS] = list(checkpoint.accumulated_steers)
             return restored, checkpoint.skill_chain_index
         if (
             same_scope
@@ -278,6 +286,8 @@ def _apply_session_checkpoint(
             )
             restored = {**checkpoint.context, **context}
             restored[CTX_PROVISIONAL_OUTPUTS] = dict(checkpoint.provisional_outputs)
+            if checkpoint.accumulated_steers:
+                restored[CTX_ACCUMULATED_STEERS] = list(checkpoint.accumulated_steers)
             return restored, checkpoint.skill_chain_index + 1
         manager.clear(session_id)
     except Exception:
@@ -297,6 +307,7 @@ async def _run_forced_skill_stream(
     history: list[dict] | None = None,
     execution_context: dict | None = None,
     prefix_cache_key: str | None = None,
+    hook_registry: HookRegistry | None = None,
 ) -> AsyncGenerator[ExecutionEvent, None]:
     yield ExecutionEvent(
         EventType.ROUTE_DECIDED,
@@ -343,6 +354,7 @@ async def _run_forced_skill_stream(
         tool_guard=tool_guard,
         react_event_loop_fn=react_event_loop,
         prefix_cache_key=prefix_cache_key,
+        hook_registry=hook_registry,
     ):
         if event.type == EventType.TEXT_DELTA:
             output_parts.append(str(event.data.get("text", "")))

@@ -300,11 +300,13 @@ function runningToolParts(running: Record<string, string>): HudPart[] {
   }
   const shown = names.slice(0, 3).join(", ");
   const suffix = names.length > 3 ? ` +${names.length - 3}` : "";
-  return [[
-    { text: "◐", color: WARNING },
-    { text: ` ${names.length} tools: `, color: MUTED },
-    { text: `${shown}${suffix}`, color: SESSION },
-  ]];
+  return [
+    [
+      { text: "◐", color: WARNING },
+      { text: ` ${names.length} tools: `, color: MUTED },
+      { text: `${shown}${suffix}`, color: SESSION },
+    ],
+  ];
 }
 
 function countedToolParts(counts: Record<string, number>, marker: string, color: string, limit: number): HudPart[] {
@@ -331,9 +333,8 @@ function memoryParts(maintenance: MemoryMaintenance | null): HudPart[] {
     const part: HudPart = [{ text: `☾ ${label}`, color: ERROR }];
     const error = maintenance?.last_error?.trim();
     if (error) {
-      const shown = error.length > MEMORY_ERROR_DISPLAY_CHARS
-        ? `${error.slice(0, MEMORY_ERROR_DISPLAY_CHARS)}…`
-        : error;
+      const shown =
+        error.length > MEMORY_ERROR_DISPLAY_CHARS ? `${error.slice(0, MEMORY_ERROR_DISPLAY_CHARS)}…` : error;
       part.push({ text: ` ${shown}`, color: MUTED });
     }
     return [part];
@@ -513,10 +514,7 @@ export function buildRunProgressParts(
   const elapsedDisplay = formatElapsed(startedAt, now);
   const wallColor =
     turnBudget.wall_limit !== null && turnBudget.wall_limit > 0
-      ? budgetToneColor(
-          elapsedSeconds / turnBudget.wall_limit,
-          turnBudget.exhausted_dimension === "wall_seconds",
-        )
+      ? budgetToneColor(elapsedSeconds / turnBudget.wall_limit, turnBudget.exhausted_dimension === "wall_seconds")
       : MUTED;
 
   const parts: HudSegment[] = [
@@ -534,12 +532,8 @@ export function buildRunProgressParts(
 
   const usedTokens = Math.max(turnBudget.tokens_used, tokenUsage.total_tokens);
   if (turnBudget.tokens_limit !== null && turnBudget.tokens_limit > 0) {
-    const tokColor = budgetToneColor(
-      usedTokens / turnBudget.tokens_limit,
-      turnBudget.exhausted_dimension === "tokens",
-    );
-    const subNote =
-      turnBudget.subagent_tokens > 0 ? ` (sub ${formatTokenCount(turnBudget.subagent_tokens)})` : "";
+    const tokColor = budgetToneColor(usedTokens / turnBudget.tokens_limit, turnBudget.exhausted_dimension === "tokens");
+    const subNote = turnBudget.subagent_tokens > 0 ? ` (sub ${formatTokenCount(turnBudget.subagent_tokens)})` : "";
     parts.push(
       { text: " · ↓ ", color: MUTED },
       {
@@ -548,8 +542,7 @@ export function buildRunProgressParts(
       },
     );
   } else if (usedTokens > 0) {
-    const subNote =
-      turnBudget.subagent_tokens > 0 ? ` (sub ${formatTokenCount(turnBudget.subagent_tokens)})` : "";
+    const subNote = turnBudget.subagent_tokens > 0 ? ` (sub ${formatTokenCount(turnBudget.subagent_tokens)})` : "";
     parts.push(
       { text: " · ↓ ", color: MUTED },
       { text: `${formatTokenCount(usedTokens)} tok${subNote}`, color: MUTED },

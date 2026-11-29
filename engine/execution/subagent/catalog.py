@@ -39,6 +39,8 @@ DEFAULT_TOKEN_BUDGET = 120_000
 # selection stay in the operator's config, out of shipped YAML.
 SUBAGENT_MODEL_ROLES = frozenset({"interactive", "background"})
 DEFAULT_MODEL_ROLE = "interactive"
+SUBAGENT_ISOLATION_MODES = frozenset({"shared", "worktree"})
+DEFAULT_ISOLATION = "shared"
 
 
 class SubAgentCatalogError(ValueError):
@@ -57,6 +59,7 @@ class SubAgentSpec:
     max_iters: int = DEFAULT_DECLARED_ITERS
     model: str = DEFAULT_MODEL_ROLE
     token_budget: int = DEFAULT_TOKEN_BUDGET
+    isolation: str = DEFAULT_ISOLATION
 
 
 def _non_empty_string(value: object, label: str) -> str:
@@ -95,6 +98,7 @@ def _parse_spec(path: Path) -> SubAgentSpec:
         "max_iters",
         "model",
         "token_budget",
+        "isolation",
     }
     unknown = set(raw) - allowed
     if unknown:
@@ -130,6 +134,12 @@ def _parse_spec(path: Path) -> SubAgentSpec:
             f"Sub-agent document {path}.model must be one of "
             f"{', '.join(sorted(SUBAGENT_MODEL_ROLES))}"
         )
+    isolation = raw.get("isolation", DEFAULT_ISOLATION)
+    if isolation not in SUBAGENT_ISOLATION_MODES:
+        raise SubAgentCatalogError(
+            f"Sub-agent document {path}.isolation must be one of "
+            f"{', '.join(sorted(SUBAGENT_ISOLATION_MODES))}"
+        )
     token_budget = raw.get("token_budget", DEFAULT_TOKEN_BUDGET)
     if (
         isinstance(token_budget, bool)
@@ -150,6 +160,7 @@ def _parse_spec(path: Path) -> SubAgentSpec:
         max_iters=min(max_iters, MAX_DECLARED_ITERS),
         model=model,
         token_budget=min(token_budget, MAX_DECLARED_TOKEN_BUDGET),
+        isolation=isolation,
     )
 
 
@@ -204,10 +215,12 @@ class SubAgentCatalog:
 
 __all__ = (
     "DEFAULT_DECLARED_ITERS",
+    "DEFAULT_ISOLATION",
     "DEFAULT_MODEL_ROLE",
     "DEFAULT_TOKEN_BUDGET",
     "MAX_DECLARED_ITERS",
     "MAX_DECLARED_TOKEN_BUDGET",
+    "SUBAGENT_ISOLATION_MODES",
     "SUBAGENT_MODEL_ROLES",
     "SUBAGENT_SCHEMA",
     "SUB_AGENT_TOOL_NAME",

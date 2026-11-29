@@ -39,11 +39,13 @@ def _detect_language(text: str) -> str | None:
 # --- Verbosity detection ---
 
 def _detect_verbosity(text: str) -> str | None:
-    """Classify user message length as terse/normal/detailed."""
-    word_count = len(text.split())
-    if word_count <= 10:
+    """Classify user message length as terse/normal/detailed (CJK-aware)."""
+    cjk_chars = len(_ZH_RE.findall(text)) + len(_JA_RE.findall(text))
+    non_cjk = _JA_RE.sub(" ", _ZH_RE.sub(" ", text))
+    effective_words = len(non_cjk.split()) + (cjk_chars / 2.0)
+    if effective_words <= 10:
         return "concise"
-    if word_count >= 80:
+    if effective_words >= 80:
         return "detailed"
     return None
 
@@ -77,11 +79,11 @@ def _detect_tech_level(text: str) -> str | None:
 
 _CODE_STYLE_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"\btype hint", re.IGNORECASE), "type hints"),
-    (re.compile(r"\b类型注解", re.IGNORECASE), "type hints"),
+    (re.compile(r"类型注解"), "type hints"),
     (re.compile(r"\bfunctional\b", re.IGNORECASE), "functional style"),
-    (re.compile(r"\b函数式\b", re.IGNORECASE), "functional style"),
+    (re.compile(r"函数式"), "functional style"),
     (re.compile(r"\bOOP\b"), "OOP"),
-    (re.compile(r"\b面向对象\b"), "OOP"),
+    (re.compile(r"面向对象"), "OOP"),
     (re.compile(r"\bdataclass", re.IGNORECASE), "dataclasses"),
     (re.compile(r"\bpydantic\b", re.IGNORECASE), "pydantic"),
     (re.compile(r"\basync\b", re.IGNORECASE), "async-first"),

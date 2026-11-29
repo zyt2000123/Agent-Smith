@@ -322,9 +322,7 @@ test("store updates and resets turnBudget and lastElision across turns", () => {
   assert.equal(store.getState().recoverableRunId, "run-budget-stop");
   assert.equal(store.getState().turnBudget?.exhausted_dimension, "tokens");
   assert.ok(
-    store
-      .getState()
-      .transcript.some((entry) => entry.kind === "system" && entry.text.includes("Token budget reached")),
+    store.getState().transcript.some((entry) => entry.kind === "system" && entry.text.includes("Token budget reached")),
   );
 
   // Starting a new turn resets per-turn budget and elision state.

@@ -36,6 +36,31 @@ TOOL_META = {
 
 MAX_READ_BYTES = 50 * 1024  # 50KB preview budget per call
 MAX_LIMIT = 2000
+_BINARY_SNIFF_BYTES = 8192
+_MAX_LINE_COUNT_BYTES = 2 * 1024 * 1024  # 2MB cap for O(1)-safe total line scan
+
+
+def _sniff_and_count_lines(resolved: str) -> tuple[bool, int, int | None]:
+    """Return ``(is_binary, file_size, total_lines_or_none)`` safely."""
+    file_size = os.path.getsize(resolved)
+    with open(resolved, "rb") as bf:
+        sample = bf.read(_BINARY_SNIFF_BYTES)
+        if b"\x00" in sample:
+            return True, file_size, None
+        if file_size > _MAX_LINE_COUNT_BYTES:
+            return False, file_size, None
+        if file_size == 0:
+            return False, 0, 0
+        newlines = sample.count(b"\n")
+        last_byte = sample[-1:]
+        while True:
+            chunk = bf.read(65536)
+            if not chunk:
+                break
+            newlines += chunk.count(b"\n")
+            last_byte = chunk[-1:]
+        total_lines = newlines + (0 if last_byte == b"\n" else 1)
+        return False, file_size, total_lines
 
 
 def _execute_sync(*, path: str, offset: int = 0, limit: int = 500) -> str:
@@ -55,6 +80,19 @@ def _execute_sync(*, path: str, offset: int = 0, limit: int = 500) -> str:
 
     start = max(0, offset)
     limit = min(max(1, limit), MAX_LIMIT)
+
+    try:
+        is_binary, file_size, total_lines = _sniff_and_count_lines(resolved)
+    except PermissionError:
+        return f"Error: permission denied: {resolved}"
+    except Exception as e:
+        return f"Error reading file: {e}"
+
+    if is_binary:
+        return (
+            f"Error: binary file detected: {resolved} ({file_size} bytes). "
+            "read_file only supports text files."
+        )
 
     try:
         with open(resolved, "r", encoding="utf-8", errors="replace") as f:
@@ -128,12 +166,14 @@ def _execute_sync(*, path: str, offset: int = 0, limit: int = 500) -> str:
 
     numbered = []
     for i, line in enumerate(selected, start=start + 1):
-        numbered.append(f"{i}\t{line.rstrip()}")
+        body = line.rstrip("\r\n")
+        numbered.append(f"{i}\t{body}")
 
+    total_suffix = f" of {total_lines}" if total_lines is not None else ""
     if selected:
-        header = f"# {resolved} (showing lines {start + 1}-{last_line})"
+        header = f"# {resolved} (showing lines {start + 1}-{last_line}{total_suffix})"
     else:
-        header = f"# {resolved} (no lines from offset {start})"
+        header = f"# {resolved} (no lines from offset {start}{total_suffix})"
     if hit_byte_limit:
         header += f" — stopped at {MAX_READ_BYTES} byte preview limit"
     elif len(selected) >= limit:

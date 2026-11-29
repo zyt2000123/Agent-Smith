@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -14,6 +15,7 @@ from ..contracts import (
     ChatResponse,
     DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_OUTPUT_TOKENS,
+    LLMContextLengthError,
     LLMProviderConfig,
     LLMRequest,
     LLMResponseError,
@@ -21,7 +23,7 @@ from ..contracts import (
     ToolCallData,
 )
 from ..events import ProviderEvent, ProviderEventType, normalize_finish_reason
-from ._http import HTTPAdapterMixin, SSEStreamLimiter, stream_event_budget
+from ._http import HTTPAdapterMixin, SSEStreamLimiter, is_context_limit_text, stream_event_budget
 from ._retry import MAX_RETRIES, is_retryable_status, retry_after_seconds
 
 logger = logging.getLogger(__name__)
@@ -251,6 +253,24 @@ class OpenAIAdapter(HTTPAdapterMixin):
                     # surface in exceptions or logs (see the boundary enforced
                     # for HTTP bodies in ``HTTPAdapterMixin._raise_for_status``).
                     if _provider_error_message(chunk) is not None:
+                        error_obj = chunk.get("error")
+                        probe_parts: list[str] = []
+                        provider_code: str | None = None
+                        if isinstance(error_obj, dict):
+                            for k in ("code", "type", "message"):
+                                v = error_obj.get(k)
+                                if isinstance(v, str) and v:
+                                    probe_parts.append(v)
+                            raw_code = error_obj.get("code") or error_obj.get("type")
+                            if isinstance(raw_code, str) and raw_code:
+                                provider_code = raw_code[:100]
+                        elif isinstance(error_obj, str):
+                            probe_parts.append(error_obj)
+                        if probe_parts and is_context_limit_text(" ".join(probe_parts)):
+                            raise LLMContextLengthError(
+                                "LLM stream request exceeds the selected model context window.",
+                                provider_code=provider_code,
+                            )
                         raise _StreamProviderError(
                             "Provider stream error.",
                             retryable=_stream_error_is_retryable(chunk),
@@ -416,9 +436,17 @@ class OpenAIAdapter(HTTPAdapterMixin):
                 yield "\n".join(data_lines)
 
     def _request_body(self, request: LLMRequest, *, stream: bool) -> dict[str, Any]:
+        messages = request.messages
+        if any(isinstance(m, dict) and "thinking_blocks" in m for m in messages):
+            messages = [
+                {k: v for k, v in m.items() if k != "thinking_blocks"}
+                if isinstance(m, dict) and "thinking_blocks" in m
+                else m
+                for m in messages
+            ]
         body: dict[str, Any] = {
             "model": self.model,
-            "messages": request.messages,
+            "messages": messages,
             "stream": stream,
         }
         if request.tools:
@@ -437,11 +465,13 @@ class OpenAIAdapter(HTTPAdapterMixin):
             # record all-zero tokens even though the caller charges by them.
             body["stream_options"] = {"include_usage": True}
         if request.prefix_cache_key:
-            # Providers document a top-level ``prefix_cache_key`` field.
-            # ``extra_body`` is an SDK client-side param, not a wire field, and
-            # the adapter serializes the body directly with httpx, so the key
-            # must be merged at the top level or the gateway never sees it.
-            body["prefix_cache_key"] = request.prefix_cache_key
+            # Official OpenAI Chat Completions expects ``prompt_cache_key``;
+            # OpenAI-compatible gateways/relays document ``prefix_cache_key``.
+            hostname = (urlparse(self.base_url).hostname or "").casefold()
+            if hostname == "api.openai.com":
+                body["prompt_cache_key"] = request.prefix_cache_key
+            else:
+                body["prefix_cache_key"] = request.prefix_cache_key
         return body
 
     @staticmethod

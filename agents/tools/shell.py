@@ -171,7 +171,14 @@ async def execute(
             env=_safe_environment(cwd),
         )
     if result.timed_out:
-        return f"Error: command timed out after {timeout}s"
+        timeout_parts = [f"Error: command timed out after {timeout}s"]
+        if result.stdout:
+            tail_out = result.stdout[-4000:]
+            timeout_parts.append(f"[partial stdout]\n{tail_out}")
+        if result.stderr:
+            tail_err = result.stderr[-4000:]
+            timeout_parts.append(f"[partial stderr]\n{tail_err}")
+        return "\n".join(timeout_parts)
     if result.error:
         return f"Error executing command: {result.error}"
 

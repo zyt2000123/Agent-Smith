@@ -16,7 +16,7 @@ from engine.llm.port import LLMPort
 from engine.observability import RunObservation
 from engine.safety.tool_guard import ToolGuard
 from engine.skill.registry import SkillRegistry
-from engine.tool.registry import ToolRegistry
+from engine.tool.registry import CORE_EAGER_TOOL_NAMES, ToolRegistry
 from engine.mcp.session_pool import MCPClientSessionPool
 
 
@@ -185,7 +185,10 @@ def build_engine_runtime(
         llm=manager.get_for_config(interactive_config, usage=LLMUsage.INTERACTIVE),
         gate_llm=manager.get_for_config(gate_config, usage=LLMUsage.GATE),
         background_llm=manager.get_for_config(background_config, usage=LLMUsage.BACKGROUND),
-        tool_registry=ToolRegistry(lazy_tool_schemas=True),
+        tool_registry=ToolRegistry(
+            lazy_tool_schemas=True,
+            eager_tool_names=CORE_EAGER_TOOL_NAMES,
+        ),
         skill_registry=skill_registry,
         tool_guard=ToolGuard(paths.safety_rules_path),
         mcp_session_pool=_mcp_client_session_pool,

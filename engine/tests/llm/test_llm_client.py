@@ -173,7 +173,9 @@ def test_request_uses_exponential_backoff_for_429(monkeypatch) -> None:
     _run_request(_client_with_post(fake_post))
 
     assert calls["n"] == 3
-    assert retry_delays == [1, 2]
+    assert len(retry_delays) == 2
+    assert 0.5 <= retry_delays[0] <= 1.0
+    assert 1.0 <= retry_delays[1] <= 2.0
 
 
 def test_request_honors_retry_after_header(monkeypatch) -> None:
@@ -497,7 +499,7 @@ def test_chat_events_retries_429_before_content(monkeypatch) -> None:
         asyncio.run(client.close())
 
     assert calls["n"] == 2
-    assert retry_delays == [1]
+    assert len(retry_delays) == 1 and 0.5 <= retry_delays[0] <= 1.0
     assert [event.type for event in events] == [
         ProviderEventType.RESPONSE_CREATED,
         ProviderEventType.OUTPUT_TEXT_DELTA,
@@ -543,7 +545,7 @@ def test_chat_events_retries_transport_error_before_content(monkeypatch) -> None
         asyncio.run(client.close())
 
     assert calls["n"] == 2
-    assert retry_delays == [1]
+    assert len(retry_delays) == 1 and 0.5 <= retry_delays[0] <= 1.0
     assert events[-1].type == ProviderEventType.RESPONSE_COMPLETED
 
 
@@ -574,7 +576,7 @@ def test_chat_events_discards_pre_content_events_from_failed_attempt(
         asyncio.run(client.close())
 
     assert calls["n"] == 2
-    assert retry_delays == [1]
+    assert len(retry_delays) == 1 and 0.5 <= retry_delays[0] <= 1.0
     assert [event.type for event in events] == [
         ProviderEventType.RESPONSE_CREATED,
         ProviderEventType.OUTPUT_TEXT_DELTA,

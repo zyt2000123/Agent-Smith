@@ -1,40 +1,47 @@
 # 13 · Common 基础设施
 
-> **定位**：`common/` 1.3k 行，五个文件——路径根、YAML 读写与合并、SQLite 连接、审计哈希链、惰性配置。**零业务逻辑。**
-> **适合**：想知道"基础设施层到底该放什么"的人；要改路径或数据库连接的人。
+> **定位**：`common/` 2.1k 行，七个模块（不含 `__init__.py`）——路径根、YAML 读写与合并、SQLite 连接、审计哈希链、Vault 本地凭据存储、敏感规则单一真源、惰性配置。**零业务逻辑。**
+> **适合**：想知道"基础设施层到底该放什么"的人；要改路径、数据库连接、Vault 凭据或敏感路径规则的人。
 
-这一层只有五个文件、两个依赖（`pyyaml` + `aiosqlite`）。**依赖数量就是边界纪律的度量**——一个基础设施层如果开始长依赖，说明它在偷偷做业务。
+这一层只有七个模块、两个外部依赖（`pyyaml` + `aiosqlite`）。**依赖数量就是边界纪律的度量**——一个基础设施层如果开始长依赖，说明它在偷偷做业务。
 
 ---
 
-## 1. 五个文件
+## 1. 七个模块
 
 ```mermaid
 flowchart TD
-    P["paths.py · 334 行<br/>运行时数据根的唯一真相源"]
-    H["hash_chain.py · 542 行<br/>防篡改追加日志"]
+    P["paths.py · 338 行<br/>运行时数据根的唯一真相源"]
+    H["hash_chain.py · 689 行<br/>防篡改追加日志"]
+    V["vault.py · 475 行<br/>本地凭据库与反向脱敏"]
+    S["sensitive_rules.py · 311 行<br/>敏感路径/文件名单一真源"]
+    D["database.py · 136 行<br/>SQLite 单例与独立后台连接"]
     Y["yaml_utils.py · 101 行<br/>安全 YAML 读写 + 深合并"]
-    D["database.py · 96 行<br/>SQLite 连接单例"]
-    C["config.py · 47 行<br/>惰性路径导出"]
+    C["config.py · 40 行<br/>惰性路径导出"]
 
     C --> P
     Y --> P
     D --> C
     D --> P
+    V --> P
 
     P -.->|"被消费"| E1["engine/safety/tool_guard.py<br/>平台写保护锚点"]
     H -.->|"被消费"| E2["engine/observability/trace_store.py<br/>engine/safety/tool_guard.py 审计日志"]
+    V -.->|"被消费"| E5["engine/tool/registry.py · engine/mcp/<br/>server/app/routers/vault.py"]
+    S -.->|"被消费"| E6["engine/safety/ · engine/sandbox/<br/>agents/tools（纯数据注入）"]
     Y -.->|"被消费"| E3["engine/llm/model_config.py<br/>engine/identity/catalog.py"]
     D -.->|"被消费"| E4["server/app/infrastructure/"]
 ```
 
 | 文件 | 行数 | 职责 |
 |---|---|---|
-| `hash_chain.py` | 542 | 防篡改追加日志（见 [06 · 安全与安全边界](../subsystems/23-工具与安全.md) §10） |
-| `paths.py` | 334 | 路径根、权限强制、内建技能镜像 |
+| `hash_chain.py` | 689 | 防篡改追加日志（含跨进程 `flock`、崩溃 `.torn` 隔离与 `.head` 锚点，见 [23 · 工具与安全](../subsystems/23-工具与安全.md) §11） |
+| `vault.py` | 475 | 本地只写凭据库 `~/.agent-smith/vault.json`（`0o600` 原子写）：`VaultStore` 在工具/MCP 边界按 `allowed_tools`/`allowed_hosts` 作用域解析 `{{vault:NAME}}`，`VaultRedactor` 反向擦除明文/URL/Base64 变体 |
+| `paths.py` | 338 | 路径根（含 `vault_path`）、权限强制、内建技能增量镜像 |
+| `sensitive_rules.py` | 311 | 仅依赖标准库的敏感路径/凭据目录/私钥扩展名/POSIX ERE 规则单一真源：同时驱动 `ToolGuard`、macOS Seatbelt `build_sbpl_sensitive_deny_clauses()` 与零依赖工具注入 `export_tool_rule_bundle()` |
+| `database.py` | 136 | 共享连接单例 + 健康检查 + 后台批量写专用的 `dedicated_connection()` |
 | `yaml_utils.py` | 101 | 安全读写 + 深合并 |
-| `database.py` | 96 | 连接单例 + 健康检查 |
-| `config.py` | 47 | 惰性单例与遗留导出 |
+| `config.py` | 40 | 惰性单例与遗留导出 |
 
 ---
 
@@ -1196,12 +1203,14 @@ flowchart TD
     style YES fill:#e8f5e9
 ```
 
-现有五个文件都满足这三条：
+现有七个文件都满足这三条：
 
 | 文件 | 业务含义 | 依赖 | 消费方 |
 |---|---|---|---|
 | `paths.py` | 无 | 标准库 | engine + server |
 | `hash_chain.py` | 无 | 标准库 | engine（两处） |
+| `vault.py` | 无 | 标准库 | engine + server |
+| `sensitive_rules.py` | 无 | 标准库 | engine + agents（纯数据注入） |
 | `yaml_utils.py` | 无 | `pyyaml` | engine + server + agents 内容 |
 | `database.py` | 无 | `aiosqlite` | server |
 | `config.py` | 无 | 无 | 全部 |
@@ -1243,9 +1252,9 @@ flowchart TD
 
 ---
 
-## 9.1 五个文件共用的六条手法
+## 9.1 七个文件共用的六条手法
 
-1 400 行代码分在五个文件里，但同样的手法反复出现。认出它们，读这一层就不必逐文件从头理解。
+约 2.1k 行代码分在七个文件里，但同样的手法反复出现。认出它们，读这一层就不必逐文件从头理解。
 
 **① 只保护自己创建的东西。** `_ensure_private_dir` 对已存在的目录直接返回不 chmod；`yaml_utils` 的写入保留已有父目录权限。程序要保护自己的数据，但不能因此改动用户的家目录或已有结构。两处都有对应测试（§10.1、§10.3）。
 

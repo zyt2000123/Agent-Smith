@@ -46,6 +46,12 @@ _CONTEXT_LIMIT_MARKERS = (
 )
 
 
+def is_context_limit_text(text: str) -> bool:
+    """Return whether a provider error snippet indicates context overflow."""
+    folded = text.casefold()
+    return any(marker in folded for marker in _CONTEXT_LIMIT_MARKERS)
+
+
 def stream_event_budget(max_output_tokens: int | None) -> int:
     """Scale the event cap to the output the operator actually asked for.
 

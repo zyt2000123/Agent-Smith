@@ -149,9 +149,10 @@ def model_limits_for(llm: object | None) -> ModelLimits:
 
 
 def context_budget_for(limits: ModelLimits) -> ContextBudget:
-    effective_window = min(
-        max(1, limits.context_window),
-        CONTEXT_COMPACTION_TRIGGER,
+    effective_window = (
+        max(1, limits.context_window)
+        if limits.context_window_declared
+        else min(max(1, limits.context_window), CONTEXT_COMPACTION_TRIGGER)
     )
     output_reserve = min(
         max(1, limits.max_output_tokens),

@@ -49,6 +49,16 @@ TOOL_META = {
                             "type": "string",
                             "description": "Short name for this task, shown in the report.",
                         },
+                        "isolation": {
+                            "type": "string",
+                            "enum": ["shared", "worktree"],
+                            "description": (
+                                "Workspace isolation mode: 'shared' (default) shares the "
+                                "current workspace; 'worktree' runs inside a temporary "
+                                "git worktree and returns the diff without mutating the "
+                                "main working tree."
+                            ),
+                        },
                     },
                     "required": ["agent_type", "prompt"],
                 },
@@ -121,13 +131,19 @@ def _coerce_tasks(tasks, known_types):
                 f"available: {', '.join(known_types)}"
             )
         label = raw.get("label")
-        cleaned.append(
-            {
-                "agent_type": agent_type,
-                "prompt": prompt.strip(),
-                "label": label.strip() if isinstance(label, str) else "",
-            }
-        )
+        isolation = raw.get("isolation")
+        if isolation is not None:
+            if not isinstance(isolation, str) or isolation.strip() not in ("shared", "worktree"):
+                return None, f"tasks[{index}].isolation must be 'shared' or 'worktree'"
+            isolation = isolation.strip()
+        item = {
+            "agent_type": agent_type,
+            "prompt": prompt.strip(),
+            "label": label.strip() if isinstance(label, str) else "",
+        }
+        if isolation is not None:
+            item["isolation"] = isolation
+        cleaned.append(item)
     return cleaned, ""
 
 
