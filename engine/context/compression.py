@@ -49,6 +49,7 @@ def _pruned_stub(char_count: int) -> str:
 # summary of itself.
 RUNTIME_USER_NOTE_PREFIX = "[Current time]\n"
 STEERING_USER_NOTE_PREFIX = "[Mid-turn user steering]\n"
+COMPACTED_ROUNDS_USER_NOTE_PREFIX = "[Earlier active-turn rounds compacted]\n"
 # 这是**内容前缀**判定，不是结构标记：用户真的粘贴一段以它开头的文本时，
 # is_request_turn 会把那条请求当成引擎注记，active_turn_bounds 因此找不到活动
 # 轮，compact_history 就把正在执行的指令压成了摘要。
@@ -79,7 +80,13 @@ def is_request_turn(message: dict) -> bool:
     content = message.get("content")
     return not (
         isinstance(content, str)
-        and content.startswith((RUNTIME_USER_NOTE_PREFIX, STEERING_USER_NOTE_PREFIX))
+        and content.startswith(
+            (
+                RUNTIME_USER_NOTE_PREFIX,
+                STEERING_USER_NOTE_PREFIX,
+                COMPACTED_ROUNDS_USER_NOTE_PREFIX,
+            )
+        )
     )
 
 
@@ -282,20 +289,20 @@ def trim_conversation_for_context_limit(
         if action_section and is_elision_note(message):
             continue
         role = str(message.get("role", "unknown"))
-        content = message.get("content")
-        if not isinstance(content, str) or not content:
-            tool_calls = message.get("tool_calls")
-            if tool_calls:
-                content = json.dumps(
-                    tool_calls,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    default=str,
-                )
-            else:
-                content = ""
-        if content:
-            history_lines.append(f"[{role}] {content}")
+        raw_content = message.get("content")
+        text_part = raw_content if isinstance(raw_content, str) else ""
+        tool_calls = message.get("tool_calls")
+        tool_part = ""
+        if tool_calls:
+            tool_part = "[tool_calls] " + json.dumps(
+                tool_calls,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            )
+        combined = "\n".join(part for part in (text_part, tool_part) if part)
+        if combined:
+            history_lines.append(f"[{role}] {combined}")
 
     history_text = "\n".join(history_lines)
     header_prefix = recovery_prefix + action_section
@@ -346,6 +353,166 @@ def trim_conversation_for_context_limit(
         else:
             high = keep - 1
     return best
+
+
+def _partition_active_tail_units(tail: list[dict]) -> list[tuple[list[dict], bool]]:
+    """Group active-turn follow-up messages into atomic units.
+
+    Returns a list of ``(messages, compactable)`` pairs where only completed
+    tool-call rounds (an ``assistant`` message with ``tool_calls`` bound to all
+    immediately following ``tool`` results and interleaved runtime clock notes)
+    are marked ``compactable=True``. Mid-turn steering notes and plain
+    assistant/user continuation drafts stay protected (``compactable=False``).
+    """
+    units: list[tuple[list[dict], bool]] = []
+    idx = 0
+    total = len(tail)
+    while idx < total:
+        msg = tail[idx]
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            group = [msg]
+            idx += 1
+            while idx < total:
+                nxt = tail[idx]
+                nxt_role = nxt.get("role")
+                nxt_content = nxt.get("content")
+                if nxt_role == "tool":
+                    group.append(nxt)
+                    idx += 1
+                    continue
+                if (
+                    nxt_role == "user"
+                    and isinstance(nxt_content, str)
+                    and nxt_content.startswith(RUNTIME_USER_NOTE_PREFIX)
+                ):
+                    group.append(nxt)
+                    idx += 1
+                    continue
+                break
+            units.append((group, True))
+            continue
+        if (
+            role == "assistant"
+            and isinstance(msg.get("content"), str)
+            and msg["content"].startswith("[Compacted ")
+            and "earlier active-turn round(s)" in msg["content"]
+            and not msg.get("tool_calls")
+        ):
+            group = [msg]
+            idx += 1
+            if idx < total:
+                nxt = tail[idx]
+                if (
+                    nxt.get("role") == "user"
+                    and isinstance(nxt.get("content"), str)
+                    and nxt["content"].startswith(COMPACTED_ROUNDS_USER_NOTE_PREFIX)
+                ):
+                    group.append(nxt)
+                    idx += 1
+            units.append((group, True))
+            continue
+        units.append(([msg], False))
+        idx += 1
+    return units
+
+
+def compact_active_turn_rounds(
+    conversation: list[dict],
+    *,
+    token_budget: int,
+    ledger: DroppedActionLedger | None = None,
+    call_outcomes: Mapping[str, ActionOutcome] | None = None,
+    tool_definitions: Mapping[str, "ToolDefinition"] | None = None,
+) -> tuple[list[dict], bool]:
+    """Fold oldest intermediate tool rounds inside an oversized active turn.
+
+    Preserves ``protected`` system messages, ``active[0]`` (the active user
+    request), every mid-turn steering message, any non-tool continuation prose,
+    and as many newest atomic tool rounds as fit within ``token_budget`` for
+    ``[*protected, *new_active]``.
+
+    Never alters a single-message active turn (``len(active) <= 1``) or an
+    active turn without tool rounds, so an oversized user prompt or prose
+    continuation still fails closed as ``UNFIT_REQUEST``.
+    """
+    if token_budget <= 0:
+        return conversation, False
+
+    protected, history, active = _split_active_context(conversation)
+    if len(active) <= 1:
+        return conversation, False
+
+    if estimate_messages_tokens([*protected, *active]) <= token_budget:
+        return conversation, False
+
+    units = _partition_active_tail_units(active[1:])
+    compactable_indices = [i for i, (_, is_compactable) in enumerate(units) if is_compactable]
+    if not compactable_indices:
+        return conversation, False
+
+    def _build_candidate(
+        drop_count: int, *, include_ledger_details: bool
+    ) -> tuple[list[dict], list[dict]]:
+        dropped_set = set(compactable_indices[:drop_count])
+        folded_msgs: list[dict] = []
+        kept_msgs: list[dict] = []
+        for idx, (unit_msgs, _is_steering) in enumerate(units):
+            if idx in dropped_set:
+                folded_msgs.extend(unit_msgs)
+            else:
+                kept_msgs.extend(unit_msgs)
+
+        note_text = (
+            f"[Compacted {drop_count} earlier active-turn round(s) "
+            f"({len(folded_msgs)} messages) to stay within context budget.]"
+        )
+        if include_ledger_details:
+            scratch = DroppedActionLedger()
+            scratch.ingest_dropped(
+                folded_msgs,
+                call_outcomes=call_outcomes,
+                tool_definitions=tool_definitions,
+            )
+            action_section = scratch.render_recovery_section(
+                max_entries=12,
+                max_bytes=1024,
+            ).strip()
+            if action_section:
+                note_text = f"{note_text}\n{action_section}"
+
+        new_active: list[dict] = [
+            active[0],
+            {"role": "assistant", "content": note_text},
+        ]
+        if not kept_msgs or kept_msgs[0].get("role") != "user":
+            new_active.append(
+                {
+                    "role": "user",
+                    "content": (
+                        COMPACTED_ROUNDS_USER_NOTE_PREFIX
+                        + "Continue from the latest active-turn context."
+                    ),
+                }
+            )
+        new_active.extend(kept_msgs)
+        return new_active, folded_msgs
+
+    for drop_count in range(1, len(compactable_indices) + 1):
+        for include_details in (True, False):
+            new_active, folded_msgs = _build_candidate(
+                drop_count, include_ledger_details=include_details
+            )
+            if estimate_messages_tokens([*protected, *new_active]) <= token_budget:
+                if ledger is not None:
+                    ledger.ingest_dropped(
+                        folded_msgs,
+                        call_outcomes=call_outcomes,
+                        tool_definitions=tool_definitions,
+                    )
+                return [*protected, *history, *new_active], True
+
+    return conversation, False
 
 
 async def compress(conversation: list[dict], llm: "LLMPort | None" = None) -> list[dict]:

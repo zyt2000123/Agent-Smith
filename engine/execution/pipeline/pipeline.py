@@ -22,6 +22,7 @@ from .gate import Gate, GateResult, LLMGate, coerce_gate_result
 from .pipeline_context import (
     CTX_AGENT_ID,
     CTX_IDENTITY_ID,
+    CTX_NODE_EVIDENCE,
     CTX_RETRY_HINT,
     CTX_ROUTE_ID,
     CTX_RUBRIC_FEEDBACK,
@@ -32,8 +33,10 @@ from .pipeline_context import (
     output_key,
 )
 from engine.execution.react.react_loop import react_event_loop
+from engine.llm.contracts import LLMResponseError
 
 if TYPE_CHECKING:
+    from engine.execution.hooks import HookRegistry
     from engine.llm.port import LLMPort
     from engine.safety.tool_guard import ToolGuard
     from engine.skill.registry import SkillRegistry
@@ -50,6 +53,7 @@ _BASE_GATE_MAX_RETRIES = 3
 # ("_") namespace so it is never checkpointed as part of the context dict;
 # the pipeline round-trips it through SessionCheckpoint.provisional_outputs.
 CTX_PROVISIONAL_OUTPUTS = "_committed_provisional_output"
+CTX_ACCUMULATED_STEERS = "_accumulated_steers"
 
 # react_loop's budget-exhaustion notices all end with this fixed suffix
 # (engine.execution.react.budget.budget_exhausted_message).  Matching it keeps
@@ -81,6 +85,7 @@ async def run_pipeline(
     start_node_idx: int = 0,
     disabled_skill_names: frozenset[str] = frozenset(),
     prefix_cache_key: str | None = None,
+    hook_registry: "HookRegistry | None" = None,
 ) -> AsyncGenerator[ExecutionEvent, None]:
     """Execute a pipeline: walk nodes sequentially, ReAct each, gate-check.
 
@@ -112,9 +117,26 @@ async def run_pipeline(
     # mapping survives a gate-driven retry of that node, but is discarded when
     # a backtrack re-runs an earlier portion of the chain.
     fallback_reasons: dict[int, str] = {}
+    skill_retries_used: dict[int, int] = {}
     from engine.execution.steering import SteeringMessage, format_steering_message
     from engine.execution.task_budget import current_task_budget
+    raw_restored_steers = context.pop(CTX_ACCUMULATED_STEERS, None) or []
     accumulated_steers: list[SteeringMessage] = []
+    for raw_steer in raw_restored_steers:
+        if isinstance(raw_steer, SteeringMessage) and raw_steer.content.strip():
+            accumulated_steers.append(raw_steer)
+        elif (
+            isinstance(raw_steer, dict)
+            and isinstance(raw_steer.get("content"), str)
+            and raw_steer["content"].strip()
+        ):
+            accumulated_steers.append(
+                SteeringMessage(
+                    steer_id=str(raw_steer.get("steer_id") or ""),
+                    content=raw_steer["content"],
+                    created_at=str(raw_steer.get("created_at") or ""),
+                )
+            )
 
     while node_idx < len(chain.nodes):
         active_budget = current_task_budget()
@@ -197,6 +219,11 @@ async def run_pipeline(
                     if accumulated_steers
                     else base_messages
                 )
+                hook_kwargs = (
+                    {"hook_registry": hook_registry}
+                    if hook_registry is not None
+                    else {}
+                )
                 if fallback_reason is not None:
                     event_stream = execute_react_fallback_events(
                         node.skill_name,
@@ -211,6 +238,7 @@ async def run_pipeline(
                         provisional_lifecycle=False,
                         react_event_loop_fn=react_event_loop,
                         prefix_cache_key=prefix_cache_key,
+                        **hook_kwargs,
                     )
                 else:
                     assert skill is not None
@@ -232,6 +260,7 @@ async def run_pipeline(
                         max_react_iters, tool_guard=tool_guard, provisional_lifecycle=False,
                         react_event_loop_fn=react_event_loop,
                         prefix_cache_key=prefix_cache_key,
+                        **hook_kwargs,
                     )
 
                 result = _NodeResult()
@@ -297,7 +326,11 @@ async def run_pipeline(
                     # ``result.text`` was never accepted by this node's gate.
                     # It may be a content-filtered or truncated provider draft,
                     # so never turn it into a normal reply (or persisted turn).
-                    _clear_checkpoint(context)
+                    # Preserve prior-node checkpoint on resumable INCOMPLETE
+                    # when at least one earlier node already committed; still
+                    # clear on terminal FAILED or when no node has committed.
+                    if result.failed_reason or not committed_output_index:
+                        _clear_checkpoint(context)
                     yield ExecutionEvent(EventType.SKILL_END, {
                         "skill": node.skill_name,
                         "status": "incomplete" if result.incomplete_reason else "error",
@@ -335,6 +368,7 @@ async def run_pipeline(
                         node.skill_name,
                         awaiting_user_input=True,
                         provisional_outputs=committed_provisional_output,
+                        accumulated_steers=accumulated_steers,
                     )
                     yield ExecutionEvent(EventType.SKILL_END, {
                         "skill": node.skill_name,
@@ -356,6 +390,7 @@ async def run_pipeline(
                     return
 
                 # 第一层：兜底门禁。为空则本次产出直接进入领域门禁。
+                context[CTX_NODE_EVIDENCE] = list(result.evidence)
                 if result.evidence_hash is not None:
                     yield ExecutionEvent(EventType.GATE_EVIDENCE, {
                         "skill": node.skill_name,
@@ -367,6 +402,7 @@ async def run_pipeline(
                     break
                 base_result = await _check_base_gates(base_gates, output, context, gate_llm or llm)
                 if base_result.infra_failure:
+                    context.pop(CTX_NODE_EVIDENCE, None)
                     provision_settled = True
                     for event in _gate_unavailable_events(
                         node.skill_name, provision_id, base_result.reason
@@ -376,6 +412,7 @@ async def run_pipeline(
                 if base_result.verdict == "pass":
                     base_passed = True
                     break
+                context.pop(CTX_NODE_EVIDENCE, None)
                 context[CTX_RETRY_HINT] = base_result.retry_hint or ""
                 yield ExecutionEvent(EventType.PROVISIONAL_RETRACT, {
                     "provision_id": provision_id, "reason": "rubric_retry",
@@ -396,6 +433,7 @@ async def run_pipeline(
             context.pop(CTX_RETRY_HINT, None)
 
             if not base_passed:
+                context.pop(CTX_NODE_EVIDENCE, None)
                 _clear_checkpoint(context)
                 yield ExecutionEvent(EventType.SKILL_END, {"skill": node.skill_name, "status": "blocked"})
                 yield ExecutionEvent(EventType.BLOCKED, {
@@ -408,7 +446,10 @@ async def run_pipeline(
 
             if isinstance(node.gate, LLMGate):
                 node.gate.set_llm(gate_llm or llm)
-            gate_result = coerce_gate_result(await node.gate.check(output, context))
+            try:
+                gate_result = coerce_gate_result(await node.gate.check(output, context))
+            finally:
+                context.pop(CTX_NODE_EVIDENCE, None)
             yield ExecutionEvent(EventType.GATE_RESULT, {
                 "skill": node.skill_name,
                 "verdict": gate_result.verdict,
@@ -428,6 +469,7 @@ async def run_pipeline(
                 yield ExecutionEvent(EventType.PROVISIONAL_COMMIT, {"provision_id": provision_id})
                 provision_settled = True
                 fallback_reasons.pop(node_idx, None)
+                skill_retries_used.pop(node_idx, None)
                 key = output_key(node.skill_name)
                 context[key] = output
                 committed_provisional_output[key] = result.was_provisional
@@ -437,6 +479,7 @@ async def run_pipeline(
                     node_idx,
                     node.skill_name,
                     provisional_outputs=committed_provisional_output,
+                    accumulated_steers=accumulated_steers,
                 )
                 yield ExecutionEvent(EventType.SKILL_END, {"skill": node.skill_name, "status": "passed"})
                 node_idx += 1
@@ -448,10 +491,19 @@ async def run_pipeline(
             provision_settled = True
 
             if fallback_reason is None:
-                # A failing node-specific gate is still a failure of this
-                # Skill attempt. Let ReAct repair the same node first, with
-                # the gate hint as context. Only a fallback that also fails is
-                # handed to the existing bounded retry/backtrack guard.
+                # A soft ``retry`` verdict lets the dedicated skill revise once
+                # with its own SKILL.md methodology and rubric feedback before
+                # degrading to bare ReAct; a hard ``fail`` verdict goes straight
+                # to ReAct fallback to repair the node.
+                if gate_result.verdict == "retry" and skill_retries_used.get(node_idx, 0) < 1:
+                    skill_retries_used[node_idx] = skill_retries_used.get(node_idx, 0) + 1
+                    if gate_result.retry_hint:
+                        context[CTX_RETRY_HINT] = gate_result.retry_hint
+                    yield ExecutionEvent(EventType.SKILL_END, {
+                        "skill": node.skill_name,
+                        "status": "retry",
+                    })
+                    continue
                 fallback_reasons[node_idx] = (
                     f"Skill {node.skill_name!r} failed the node gate: "
                     f"{gate_result.reason}."
@@ -508,6 +560,8 @@ async def run_pipeline(
                 )
                 for fallback_idx in [index for index in fallback_reasons if index >= target_idx]:
                     del fallback_reasons[fallback_idx]
+                for retry_idx in [index for index in skill_retries_used if index >= target_idx]:
+                    del skill_retries_used[retry_idx]
                 # 回溯同样要把失败原因带到目标节点。否则 planning 重跑时
                 # messages 仍是最初的原始需求，模型拿不到"为什么被打回"的任何
                 # 信号，大概率复现同一份产出 —— 而 FailureLoopGuard 按 skill
@@ -528,16 +582,18 @@ async def run_pipeline(
             if gate_result.retry_hint:
                 context[CTX_RETRY_HINT] = gate_result.retry_hint
             yield ExecutionEvent(EventType.SKILL_END, {"skill": node.skill_name, "status": "retry"})
-        except Exception:
+        except Exception as exc:
+            context.pop(CTX_NODE_EVIDENCE, None)
             if not provision_settled:
                 yield ExecutionEvent(EventType.PROVISIONAL_RETRACT, {
                     "provision_id": provision_id, "reason": "execution_error",
                 })
             yield ExecutionEvent(EventType.SKILL_END, {"skill": node.skill_name, "status": "error"})
-            # 进程内异常与 blocked/incomplete/failed 一样是终态：错误已上抛给
-            # 调用方，重跑应从头开始。只有真正的进程崩溃（走不到这里）才留下
-            # checkpoint，由 agent_loop 的 crash-resume 消费。
-            _clear_checkpoint(context)
+            # Preserve prior-node checkpoint on transient provider outage
+            # (LLMResponseError) so re-sending resumes after the last committed
+            # node; clear on arbitrary runtime errors.
+            if not (isinstance(exc, LLMResponseError) and committed_output_index):
+                _clear_checkpoint(context)
             raise
 
     # Provisional events now reach the session UI.  The final semantic text is
@@ -793,6 +849,7 @@ async def _save_checkpoint(
     *,
     awaiting_user_input: bool = False,
     provisional_outputs: dict[str, bool] | None = None,
+    accumulated_steers: list | None = None,
 ) -> None:
     session_id = str(context.get(CTX_SESSION_ID) or "")
     state_dir = str(context.get(CTX_STATE_DIR) or "")
@@ -800,6 +857,24 @@ async def _save_checkpoint(
         return
     try:
         from .checkpoint import SessionStateManager, SessionCheckpoint
+        serialized_steers: list[dict] = []
+        for item in accumulated_steers or ():
+            if isinstance(item, dict):
+                content = str(item.get("content") or "")
+                if content.strip():
+                    serialized_steers.append({
+                        "steer_id": str(item.get("steer_id") or ""),
+                        "content": content,
+                        "created_at": str(item.get("created_at") or ""),
+                    })
+            else:
+                content = str(getattr(item, "content", "") or "")
+                if content.strip():
+                    serialized_steers.append({
+                        "steer_id": str(getattr(item, "steer_id", "") or ""),
+                        "content": content,
+                        "created_at": str(getattr(item, "created_at", "") or ""),
+                    })
         checkpoint = SessionCheckpoint(
             agent_id=str(context.get(CTX_AGENT_ID) or ""),
             session_id=session_id,
@@ -813,6 +888,7 @@ async def _save_checkpoint(
             run_id=str(context.get(CTX_RUN_ID) or ""),
             awaiting_user_input=awaiting_user_input,
             provisional_outputs=dict(provisional_outputs or {}),
+            accumulated_steers=serialized_steers,
         )
         # P9: json.dump + fsync + os.replace + chmod must not run on the event
         # loop; checkpoint writes happen after every committed node.

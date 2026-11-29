@@ -19,7 +19,10 @@ from .host import (
     CommandResult,
     ExecutionEnvironment,
     LocalExecutionEnvironment,
+    OutputDeltaCallback,
     detect_network_denied_hint,
+    get_output_delta_callback,
+    use_output_delta_callback,
 )
 from .linux_bwrap import (
     BwrapAvailability,
@@ -66,6 +69,7 @@ __all__ = (
     "LocalExecutionEnvironment",
     "MacOSSeatbeltEnvironment",
     "MAX_OUTPUT",
+    "OutputDeltaCallback",
     "ResolvedSandboxProfile",
     "SandboxBackendChoice",
     "SandboxFallbackPolicy",
@@ -77,8 +81,10 @@ __all__ = (
     "detect_bwrap_availability",
     "detect_network_denied_hint",
     "format_doctor_report",
+    "get_output_delta_callback",
     "probe_bwrap_availability",
     "resolve_sandbox_profile",
     "run_doctor",
     "run_doctor_async",
+    "use_output_delta_callback",
 )

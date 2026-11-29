@@ -109,16 +109,42 @@ def _call_fingerprint(call: ToolCall) -> str:
     )
 
 
+CORE_EAGER_TOOL_NAMES: frozenset[str] = frozenset({
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_dir",
+    "glob_files",
+    "grep",
+    "shell",
+})
+
+
 class ToolRegistry:
-    def __init__(self, *, lazy_tool_schemas: bool = False) -> None:
-        # The product runtime enables this to keep complete schemas out of the
-        # first provider request.  Retaining the legacy default preserves the
-        # public registry contract for embedders that call ReAct directly.
+    def __init__(
+        self,
+        *,
+        lazy_tool_schemas: bool = False,
+        eager_tool_names: Iterable[str] | None = None,
+    ) -> None:
+        # The product runtime enables lazy_tool_schemas to keep rarely used and
+        # MCP schemas out of the first provider request, while eager_tool_names
+        # keeps core everyday tools immediately callable without extra
+        # get_tool_schema round-trips or prompt-cache invalidation.
         self.lazy_tool_schemas = lazy_tool_schemas
+        self.eager_tool_names: frozenset[str] = frozenset(
+            _canonical_tool_name(name)
+            for name in (eager_tool_names or ())
+            if isinstance(name, str) and name.strip()
+        )
         self._tools: dict[str, tuple[ToolDefinition, Callable]] = {}
         self._enabled: set[str] | None = None
         self._execution_ledger: ToolExecutionLedger | None = None
         self._working_dir: Path | None = None
+        self._active_working_dir: ContextVar[Path | None] = ContextVar(
+            f"agent_smith_active_working_dir_{id(self)}",
+            default=None,
+        )
         self._host_environment: ExecutionEnvironment = LocalExecutionEnvironment()
         self._sandbox_environment: ExecutionEnvironment | None = None
         self._wants_environment: set[str] = set()
@@ -549,10 +575,24 @@ class ToolRegistry:
         """Bind the root used for relative paths during one agent run."""
         self._working_dir = Path(working_dir).expanduser().resolve() if working_dir else None
 
+    @contextmanager
+    def use_working_directory(self, working_dir: str | Path | None) -> Iterator[None]:
+        """Task-locally override the active working directory (e.g. sub-agent worktree)."""
+        if working_dir is None:
+            yield
+            return
+        resolved = Path(working_dir).expanduser().resolve()
+        token = self._active_working_dir.set(resolved)
+        try:
+            yield
+        finally:
+            self._active_working_dir.reset(token)
+
     @property
     def working_directory(self) -> Path | None:
-        """Resolved workspace bound for the current request, if any."""
-        return self._working_dir
+        """Resolved workspace bound for the current request (or task-local override)."""
+        override = self._active_working_dir.get()
+        return override if override is not None else self._working_dir
 
     def normalize_call(self, call: ToolCall) -> ToolCall:
         """Resolve declared paths against the bound project directory.
@@ -564,7 +604,8 @@ class ToolRegistry:
         provider silently fall back to the process working directory.
         """
         tool_name = _canonical_tool_name(call.name)
-        if self._working_dir is None:
+        working_dir = self.working_directory
+        if working_dir is None:
             if tool_name == call.name:
                 return call
             return ToolCall(
@@ -592,7 +633,7 @@ class ToolRegistry:
             else None
         )
         if isinstance(properties, dict) and "cwd" in properties and not arguments.get("cwd"):
-            arguments["cwd"] = str(self._working_dir)
+            arguments["cwd"] = str(working_dir)
 
         for argument_name in definition.path_args:
             value = arguments.get(argument_name)
@@ -604,7 +645,7 @@ class ToolRegistry:
                 value = default
             candidate = Path(value).expanduser()
             if not candidate.is_absolute():
-                candidate = self._working_dir / candidate
+                candidate = working_dir / candidate
             # Absolutize without following symlinks, so the guard still sees the
             # component names the caller actually wrote.
             declared_paths.setdefault(argument_name, os.path.abspath(str(candidate)))
@@ -657,28 +698,6 @@ class ToolRegistry:
         func: Callable,
         environment: ExecutionEnvironment,
     ) -> ToolResult:
-        ledger = self._execution_ledger if defn.side_effect != "none" else None
-        idempotency_key = call.idempotency_key or (
-            ledger.idempotency_key_for(
-                call_id=call.id,
-                tool_name=tool_name,
-                arguments=call.arguments,
-            )
-            if ledger is not None
-            else call.id
-        )
-        claimed = False
-        if ledger is not None:
-            decision = ledger.begin(
-                call_id=call.id,
-                tool_name=tool_name,
-                idempotency_key=idempotency_key,
-                idempotent=defn.idempotent,
-            )
-            if decision.result is not None:
-                return decision.result
-            claimed = decision.claimed
-
         arguments: dict[str, Any] = dict(call.arguments)
         resolved_secrets: list[tuple[str, str]] = []
         active_guard = self._effective_tool_guard()
@@ -688,7 +707,7 @@ class ToolRegistry:
 
         all_vault_entries = None
         if vault_store is not None:
-            from common.vault import VaultRedactor, extract_vault_placeholders
+            from common.vault import extract_vault_placeholders
 
             all_vault_entries = vault_store.all_entries()
             if extract_vault_placeholders(arguments):
@@ -714,6 +733,28 @@ class ToolRegistry:
                         error_kind="policy_blocked",
                     )
                     return self._finalize_result(result, tool_name)
+
+        ledger = self._execution_ledger if defn.side_effect != "none" else None
+        idempotency_key = call.idempotency_key or (
+            ledger.idempotency_key_for(
+                call_id=call.id,
+                tool_name=tool_name,
+                arguments=call.arguments,
+            )
+            if ledger is not None
+            else call.id
+        )
+        claimed = False
+        if ledger is not None:
+            decision = ledger.begin(
+                call_id=call.id,
+                tool_name=tool_name,
+                idempotency_key=idempotency_key,
+                idempotent=defn.idempotent,
+            )
+            if decision.result is not None:
+                return decision.result
+            claimed = decision.claimed
 
         # When the session is tainted and calling web_fetch/web_crawl on an
         # allowlisted host, pass the allowed host patterns so 3xx redirects are
@@ -748,72 +789,105 @@ class ToolRegistry:
             )
 
         redacted_keys: list[str] = []
+        finished = False
+        result: ToolResult | None = None
         try:
-            content = await self._invoke(func, arguments, defn.timeout_seconds)
-            content_text, redacted_keys = _redact_text(str(content))
-            is_error = _looks_like_tool_error(content_text)
-            result = ToolResult(
-                call_id=call.id,
-                content=content_text,
-                is_error=is_error,
-                error_kind="provider_error" if is_error else None,
-                retryable=defn.retryable if is_error else False,
-                side_effect_status=(
-                    "unknown" if is_error and defn.side_effect != "none"
-                    else "completed" if defn.side_effect != "none"
-                    else "none"
-                ),
-            )
-            last_cmd_result = getattr(environment, "last_result", None)
-            if defn.opaque_command:
-                result.metadata["sandbox_backend"] = (
-                    getattr(last_cmd_result, "sandbox_backend", None)
-                    or getattr(environment, "backend_id", environment.name)
+            try:
+                if defn.is_write_tool and defn.path_args:
+                    from .snapshot import record_pre_write_snapshot
+
+                    record_pre_write_snapshot(call, defn)
+                content = await self._invoke(func, arguments, defn.timeout_seconds)
+                content_text, redacted_keys = _redact_text(str(content))
+                is_error = _looks_like_tool_error(content_text)
+                result = ToolResult(
+                    call_id=call.id,
+                    content=content_text,
+                    is_error=is_error,
+                    error_kind="provider_error" if is_error else None,
+                    retryable=defn.retryable if is_error else False,
+                    side_effect_status=(
+                        "unknown" if is_error and defn.side_effect != "none"
+                        else "completed" if defn.side_effect != "none"
+                        else "none"
+                    ),
                 )
-                result.metadata["network_used"] = bool(
-                    getattr(last_cmd_result, "network_used", False)
-                    if last_cmd_result is not None
-                    else call.arguments.get("network") is True
+                last_cmd_result = getattr(environment, "last_result", None)
+                if defn.opaque_command:
+                    result.metadata["sandbox_backend"] = (
+                        getattr(last_cmd_result, "sandbox_backend", None)
+                        or getattr(environment, "backend_id", environment.name)
+                    )
+                    result.metadata["network_used"] = bool(
+                        getattr(last_cmd_result, "network_used", False)
+                        if last_cmd_result is not None
+                        else call.arguments.get("network") is True
+                    )
+            except asyncio.TimeoutError:
+                result = ToolResult(
+                    call_id=call.id,
+                    content=f"Tool timed out after {defn.timeout_seconds:g}s",
+                    is_error=True,
+                    error_kind="timeout",
+                    retryable=defn.retryable,
+                    timed_out=True,
+                    side_effect_status="unknown" if defn.side_effect != "none" else "none",
                 )
-        except asyncio.TimeoutError:
-            result = ToolResult(
-                call_id=call.id,
-                content=f"Tool timed out after {defn.timeout_seconds:g}s",
-                is_error=True,
-                error_kind="timeout",
-                retryable=defn.retryable,
-                timed_out=True,
-                side_effect_status="unknown" if defn.side_effect != "none" else "none",
-            )
-        except Exception as exc:
-            err_text, redacted_keys = _redact_text(str(exc))
-            result = ToolResult(
-                call_id=call.id,
-                content=err_text,
-                is_error=True,
-                error_kind="exception",
-                retryable=defn.retryable,
-                side_effect_status="unknown" if defn.side_effect != "none" else "none",
-            )
+            except Exception as exc:
+                err_text, redacted_keys = _redact_text(str(exc))
+                result = ToolResult(
+                    call_id=call.id,
+                    content=err_text,
+                    is_error=True,
+                    error_kind="exception",
+                    retryable=defn.retryable,
+                    side_effect_status="unknown" if defn.side_effect != "none" else "none",
+                )
+            finally:
+                # Drop resolved secret references promptly after invocation
+                arguments = {}
+
+            if resolved_secrets:
+                result.metadata["vault_keys_used"] = [k for k, _ in resolved_secrets]
+            if redacted_keys:
+                result.metadata["vault_redacted"] = True
+                result.metadata["vault_redacted_keys"] = redacted_keys
+
+            # Plain string truncation: a thread hop costs more than the work.
+            result = self._finalize_result(result, tool_name)
+            if ledger is not None and claimed:
+                ledger.finish(
+                    call_id=call.id,
+                    idempotency_key=idempotency_key,
+                    result=result,
+                )
+                finished = True
+            return result
         finally:
-            # Drop resolved secret references promptly after invocation
-            arguments = {}
-
-        if resolved_secrets:
-            result.metadata["vault_keys_used"] = [k for k, _ in resolved_secrets]
-        if redacted_keys:
-            result.metadata["vault_redacted"] = True
-            result.metadata["vault_redacted_keys"] = redacted_keys
-
-        # Plain string truncation: a thread hop costs more than the work.
-        result = self._finalize_result(result, tool_name)
-        if ledger is not None and claimed:
-            ledger.finish(
-                call_id=call.id,
-                idempotency_key=idempotency_key,
-                result=result,
-            )
-        return result
+            if ledger is not None and claimed and not finished:
+                # Guarantee a claimed row never remains wedged in 'running' on
+                # cancellation or unexpected BaseException.
+                fallback_result = result or ToolResult(
+                    call_id=call.id,
+                    content="Tool execution cancelled before completion",
+                    is_error=True,
+                    error_kind="cancelled",
+                    retryable=defn.retryable,
+                    side_effect_status="unknown" if defn.side_effect != "none" else "none",
+                )
+                try:
+                    ledger.finish(
+                        call_id=call.id,
+                        idempotency_key=idempotency_key,
+                        result=fallback_result,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to finalize ledger row for %s (%s)",
+                        tool_name,
+                        call.id,
+                        exc_info=True,
+                    )
 
     async def execute(self, call: ToolCall) -> ToolResult:
         # ``execute`` is also used by a few internal integrations and tests
@@ -973,9 +1047,15 @@ class ScopedToolRegistry:
         names: Iterable[str],
         *,
         tool_guard: ToolGuard | None = None,
+        working_directory: Path | None = None,
     ) -> None:
         self._registry = registry
         self._tool_guard_override = tool_guard
+        self._working_dir_override = (
+            Path(working_directory).expanduser().resolve()
+            if working_directory is not None
+            else None
+        )
         self._allowed = frozenset(
             _canonical_tool_name(name)
             for name in names
@@ -996,11 +1076,19 @@ class ScopedToolRegistry:
 
     @property
     def working_directory(self) -> Path | None:
-        return self._registry.working_directory
+        return (
+            self._working_dir_override
+            if self._working_dir_override is not None
+            else self._registry.working_directory
+        )
 
     @property
     def lazy_tool_schemas(self) -> bool:
         return self._registry.lazy_tool_schemas
+
+    @property
+    def eager_tool_names(self) -> frozenset[str]:
+        return self._registry.eager_tool_names
 
     def get_schemas(
         self,
@@ -1049,8 +1137,35 @@ class ScopedToolRegistry:
             return self._registry.unavailable_tool_message(name)
         return f"Tool disabled for this pipeline node: {canonical}"
 
+    @contextmanager
+    def _scoped_context(self) -> Iterator[None]:
+        use_wd = (
+            self._registry.use_working_directory(self._working_dir_override)
+            if self._working_dir_override is not None
+            and hasattr(self._registry, "use_working_directory")
+            else None
+        )
+        use_guard = (
+            self._registry.use_tool_guard(self._tool_guard_override)
+            if self._tool_guard_override is not None
+            and hasattr(self._registry, "use_tool_guard")
+            else None
+        )
+        if use_wd is not None and use_guard is not None:
+            with use_wd, use_guard:
+                yield
+        elif use_wd is not None:
+            with use_wd:
+                yield
+        elif use_guard is not None:
+            with use_guard:
+                yield
+        else:
+            yield
+
     def normalize_call(self, call: ToolCall) -> ToolCall:
-        return self._registry.normalize_call(call)
+        with self._scoped_context():
+            return self._registry.normalize_call(call)
 
     @contextmanager
     def authorize_execution(
@@ -1060,26 +1175,25 @@ class ScopedToolRegistry:
         approval_id: str | None = None,
         approval_scope: ApprovalScope | None = None,
     ) -> Iterator[None]:
-        with self._registry.authorize_execution(
-            call,
-            approval_id=approval_id,
-            approval_scope=approval_scope,
-        ):
-            yield
+        with self._scoped_context():
+            with self._registry.authorize_execution(
+                call,
+                approval_id=approval_id,
+                approval_scope=approval_scope,
+            ):
+                yield
 
     async def execute(self, call: ToolCall) -> ToolResult:
-        call = self._registry.normalize_call(call)
-        if _canonical_tool_name(call.name) not in self._active_names():
-            return ToolResult(
-                call_id=call.id,
-                content=self.unavailable_tool_message(call.name),
-                is_error=True,
-                error_kind="tool_disabled",
-            )
-        if self._tool_guard_override is not None and hasattr(self._registry, "use_tool_guard"):
-            with self._registry.use_tool_guard(self._tool_guard_override):
-                return await self._registry.execute(call)
-        return await self._registry.execute(call)
+        with self._scoped_context():
+            call = self._registry.normalize_call(call)
+            if _canonical_tool_name(call.name) not in self._active_names():
+                return ToolResult(
+                    call_id=call.id,
+                    content=self.unavailable_tool_message(call.name),
+                    is_error=True,
+                    error_kind="tool_disabled",
+                )
+            return await self._registry.execute(call)
 
 
 _EXIT_CODE_RE = re.compile(r"^\[exit_code=(-?\d+)\]")

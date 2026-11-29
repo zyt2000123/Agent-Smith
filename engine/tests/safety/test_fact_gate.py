@@ -278,3 +278,64 @@ def test_tool_policy_maps_fact_gate_to_preflight_observation() -> None:
     assert not decision.allowed
     assert decision.challenged
     assert decision.observation.startswith("[PREFLIGHT]")
+
+
+def test_fact_gate_skips_challenge_after_file_was_read(tmp_path) -> None:
+    target = tmp_path / "service.py"
+    target.write_text("PORT = 8080\n", encoding="utf-8")
+
+    gate = _gate()
+    policy = ToolPolicy(fact_gate=gate)
+
+    # Reading the file records turn-local evidence.
+    policy.record_tool_success(_call("read_file", path=str(target)))
+
+    # Editing or overwriting the same file no longer triggers a blind-edit challenge.
+    edit_decision = policy.evaluate(_call("edit_file", path=str(target)))
+    write_decision = policy.evaluate(_call("write_file", path=str(target)))
+
+    assert edit_decision.allowed
+    assert not edit_decision.challenged
+    assert write_decision.allowed
+    assert not write_decision.challenged
+
+
+def test_fact_gate_still_challenges_blind_edit_of_unread_existing_file(tmp_path) -> None:
+    read_file = tmp_path / "a.py"
+    other_file = tmp_path / "b.py"
+    read_file.write_text("x = 1\n", encoding="utf-8")
+    other_file.write_text("y = 2\n", encoding="utf-8")
+
+    gate = _gate()
+    policy = ToolPolicy(fact_gate=gate)
+    policy.record_tool_success(_call("read_file", path=str(read_file)))
+
+    decision = policy.evaluate(_call("edit_file", path=str(other_file)))
+
+    assert not decision.allowed
+    assert decision.challenged
+
+
+def test_fact_gate_skips_challenge_for_creating_brand_new_abs_file(tmp_path) -> None:
+    new_file = tmp_path / "fresh.txt"
+    assert not new_file.exists()
+
+    decision = ToolPolicy(fact_gate=_gate()).evaluate(
+        _call("write_file", path=str(new_file))
+    )
+
+    assert decision.allowed
+    assert not decision.challenged
+
+
+def test_fact_gate_still_challenges_overwriting_existing_abs_file_without_read(tmp_path) -> None:
+    existing = tmp_path / "existing.txt"
+    existing.write_text("old content\n", encoding="utf-8")
+
+    decision = ToolPolicy(fact_gate=_gate()).evaluate(
+        _call("write_file", path=str(existing))
+    )
+
+    assert not decision.allowed
+    assert decision.challenged
+

@@ -45,6 +45,7 @@ from engine.llm.observability import generation_context, llm_purpose
 from engine.safety.approval import APPROVAL_BROKER, use_approval_context
 from engine.safety.fact_gate import FactGate, FactGateContext, use_fact_gate
 from engine.tool.ledger import ToolExecutionLedger
+from engine.tool.snapshot import use_snapshot_context
 
 from .agent_loop import run_agent_stream
 from .preparation import (
@@ -715,6 +716,10 @@ async def _run_events_with_runtime(
             use_approval_context(APPROVAL_BROKER, run_id),
             use_steering_inbox(steering_inbox),
             use_task_budget(task_budget),
+            use_snapshot_context(
+                runtime.session_id if not request.ephemeral else None,
+                run_id,
+            ),
             generation_context(run_id=run_id, session_id=runtime.session_id),
             llm_purpose("main"),
         ):

@@ -132,27 +132,57 @@ class MCPClientSessionPool:
             await _close_servers(entry.servers)
 
     async def _connect_all(self, configured_servers: list[dict[str, Any]]) -> list[SessionMCPServer]:
-        servers: list[SessionMCPServer] = []
-        failures = 0
+        if not configured_servers:
+            return []
+        tasks = [
+            asyncio.create_task(self._connect_server(config))
+            for config in configured_servers
+        ]
         try:
-            for config in configured_servers:
-                try:
-                    client, tools = await self._connect_server(config)
-                    servers.append(SessionMCPServer(
+            outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            settled = await asyncio.gather(*tasks, return_exceptions=True)
+            connected: list[SessionMCPServer] = []
+            for config, outcome in zip(configured_servers, settled):
+                if not isinstance(outcome, BaseException):
+                    client, tools = outcome
+                    connected.append(SessionMCPServer(
                         client=client,
                         prefix=mcp_tool_prefix_from_config(config),
                         tools=tools,
                     ))
-                except Exception:
-                    failures += 1
-                    logger.exception(
-                        "failed to connect session MCP server: %r",
-                        mcp_server_log_summary(config),
-                    )
-        except BaseException:
-            await _close_servers(servers)
+            await _close_servers(connected)
             raise
-        if configured_servers and failures == len(configured_servers):
+
+        servers: list[SessionMCPServer] = []
+        failures = 0
+        fatal_error: BaseException | None = None
+        for config, outcome in zip(configured_servers, outcomes):
+            if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+                if fatal_error is None:
+                    fatal_error = outcome
+                continue
+            if isinstance(outcome, Exception):
+                failures += 1
+                logger.error(
+                    "failed to connect session MCP server: %r",
+                    mcp_server_log_summary(config),
+                    exc_info=outcome,
+                )
+                continue
+            client, tools = outcome
+            servers.append(SessionMCPServer(
+                client=client,
+                prefix=mcp_tool_prefix_from_config(config),
+                tools=tools,
+            ))
+        if fatal_error is not None:
+            await _close_servers(servers)
+            raise fatal_error
+        if failures == len(configured_servers):
             # Never cache an empty server list under a fingerprint whose
             # connect failed: that would silently remove every MCP tool for
             # the session while still short-circuiting the retry on the next

@@ -55,6 +55,9 @@ class SessionCheckpoint:
     # the user is part-way through purely because of an upgrade, so it resumes
     # on the remaining checks and self-heals at the next checkpoint write.
     node_skill: str = ""
+    # Mid-turn user steering notes accumulated across pipeline nodes so a
+    # paused or crash-resumed chain keeps honoring earlier steering guidance.
+    accumulated_steers: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)

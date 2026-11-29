@@ -92,20 +92,21 @@ def _write_fp(path: Path, fp: str) -> None:
     atomic_write_text(path, fp)
 
 
-def _load_recent(
+def _load_recent_with_count(
     memory_dir: Path,
     *,
     from_offset: bool = False,
     offset: int | None = None,
-) -> list[dict]:
-    """Load events from recent.jsonl.
+) -> tuple[list[dict], int]:
+    """Load events from recent.jsonl alongside the exact line count read.
 
-    When *from_offset* is True, only return entries after the last
-    successfully compiled offset (stored in ``.compile_offset``).
+    Returning the snapshot line count lets empty-view callers advance their
+    cursor strictly to what they actually scanned instead of re-counting the
+    file later (which could skip lines appended concurrently in between).
     """
     recent = memory_dir / "recent.jsonl"
     if not recent.is_file():
-        return []
+        return [], 0
     lines = recent.read_text(encoding="utf-8").strip().splitlines()
     if offset is None:
         offset = _read_offset(memory_dir) if from_offset else 0
@@ -122,6 +123,25 @@ def _load_recent(
             # count that maps back to lines on its own.
             parsed["_line"] = index
             entries.append(parsed)
+    return entries, len(lines)
+
+
+def _load_recent(
+    memory_dir: Path,
+    *,
+    from_offset: bool = False,
+    offset: int | None = None,
+) -> list[dict]:
+    """Load events from recent.jsonl.
+
+    When *from_offset* is True, only return entries after the last
+    successfully compiled offset (stored in ``.compile_offset``).
+    """
+    entries, _ = _load_recent_with_count(
+        memory_dir,
+        from_offset=from_offset,
+        offset=offset,
+    )
     return entries
 
 
@@ -271,8 +291,6 @@ def _build_view_prompt(
     return f"""\
 Propose a change set for the `{spec.path.as_posix()}` memory view.
 
-Current time (UTC): {current_time}
-
 Canonical MemoryPolicy:
 {policy.instructions_for(view, role="compiler")}
 
@@ -287,6 +305,7 @@ bracketed value is the `evidence.ref` for any change you base on that line, and
 
 Legal `section` values for this view: {", ".join(spec.sections)}
 Legal `view` value: {view}
+Current time (UTC): {current_time}
 
 Output only the JSON object described by the policy. If nothing in the evidence
 is worth remembering, output {{"nothing_to_record": true, "changes": []}}.
@@ -600,17 +619,18 @@ async def compile_context(
     # From its own cursor, not from line 0. Reading the whole log every time meant
     # the 24k prompt budget pinned context to the oldest evidence once the log
     # outgrew it, so newly stated preferences at the tail were never seen.
-    entries = _entries_for_view(
-        _load_recent(memory_dir, offset=_read_offset(memory_dir, "context")),
-        "context",
+    current_offset = _read_offset(memory_dir, "context")
+    recent_entries, scanned_total = _load_recent_with_count(
+        memory_dir,
+        offset=current_offset,
     )
+    entries = _entries_for_view(recent_entries, "context")
     if not entries:
         # Nothing unconsumed is user-scoped, so nothing here will ever reach
-        # context.md. Move the cursor to the end of the log, or these lines block
-        # Dream's reclamation forever.
-        total = _total_lines(memory_dir)
-        if total > _read_offset(memory_dir, "context"):
-            _write_offset(memory_dir, total, "context")
+        # context.md. Move the cursor to the exact snapshot line count we
+        # scanned (never re-counting later, which could skip concurrent appends).
+        if scanned_total > current_offset:
+            _write_offset(memory_dir, scanned_total, "context")
         return False
 
     target = resolve_view_path(policy, memory_dir.parent, "context")
@@ -644,7 +664,8 @@ async def compile_context(
             ),
             timeout=_DURABLE_REVIEW_TIMEOUT_SECONDS,
         )
-        _commit_view(
+        await asyncio.to_thread(
+            _commit_view,
             policy,
             "context",
             memory_dir,
@@ -689,20 +710,22 @@ async def compile_durable(
     produced no events.
     """
     policy = _MEMORY_POLICY
-    entries = _entries_for_view(_load_recent(memory_dir, from_offset=True), "durable")
+    current_offset = _read_offset(memory_dir)
+    recent_entries, scanned_total = _load_recent_with_count(
+        memory_dir,
+        offset=current_offset,
+    )
+    entries = _entries_for_view(recent_entries, "durable")
 
     out = resolve_view_path(policy, memory_dir.parent, "durable")
     fp_file = memory_dir / ".fp_durable"
-    ensure_durable_template(memory_dir)
+    await asyncio.to_thread(ensure_durable_template, memory_dir)
 
     if not entries:
         # Nothing in the unconsumed span can ever become durable memory, so the
-        # cursor moves to the end of the log. Leaving it behind would pin those
-        # lines against Dream's reclamation forever, and durable will not learn
-        # anything from them on a later pass either.
-        total = _total_lines(memory_dir)
-        if total > _read_offset(memory_dir):
-            _write_offset(memory_dir, total)
+        # cursor moves to the exact snapshot line count scanned.
+        if scanned_total > current_offset:
+            _write_offset(memory_dir, scanned_total)
         return False
 
     fp = _fingerprint([f"{e.get('timestamp', '')}:{e.get('task', '')[:50]}" for e in entries])
@@ -740,7 +763,8 @@ async def compile_durable(
         )
         if not draft.document:
             raise MemoryCompilationError("durable compilation output was empty")
-        _commit_view(
+        await asyncio.to_thread(
+            _commit_view,
             policy,
             "durable",
             memory_dir,

@@ -6,6 +6,7 @@ import asyncio
 import copy
 import os
 import sys
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -187,7 +188,7 @@ class MacOSSeatbeltEnvironment:
             scoped._approved_network = False
         return scoped
 
-    def _profile(self, *, network: bool = False) -> str:
+    def _profile(self, *, network: bool = False, has_tmpdir: bool = False) -> str:
         allow_outbound = bool(network or self._approved_host_access)
         runtime_denies = "\n".join(
             "(deny file-read* file-write* "
@@ -218,6 +219,10 @@ class MacOSSeatbeltEnvironment:
                 '(allow network-outbound (remote unix-socket (subpath (param "WORKSPACE"))))',
                 '(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")))',
             ]
+            if has_tmpdir:
+                network_clauses.append(
+                    '(allow network-outbound (remote unix-socket (subpath (param "SANDBOX_TMPDIR"))))'
+                )
         elif self._default_network == "none":
             network_clauses = ["(deny network*)"]
         else:
@@ -229,6 +234,11 @@ class MacOSSeatbeltEnvironment:
                 '(allow network-bind (local unix-socket (subpath (param "WORKSPACE"))))',
                 '(allow network-outbound (remote unix-socket (subpath (param "WORKSPACE"))))',
             ]
+            if has_tmpdir:
+                network_clauses.extend([
+                    '(allow network-bind (local unix-socket (subpath (param "SANDBOX_TMPDIR"))))',
+                    '(allow network-outbound (remote unix-socket (subpath (param "SANDBOX_TMPDIR"))))',
+                ])
 
         parts: list[str] = [
             "(version 1)",
@@ -246,6 +256,12 @@ class MacOSSeatbeltEnvironment:
             '(allow file-read* (subpath (param "WORKSPACE")))',
             '(allow file-write* (subpath (param "WORKSPACE")))',
         ]
+        if has_tmpdir:
+            parts.extend([
+                '(allow file-read-metadata (path-ancestors (param "SANDBOX_TMPDIR")))',
+                '(allow file-read* (subpath (param "SANDBOX_TMPDIR")))',
+                '(allow file-write* (subpath (param "SANDBOX_TMPDIR")))',
+            ])
         if allow_outbound:
             # Allow standard macOS TLS trust/resolver config reads when outbound
             # network is explicitly approved, without exposing user $HOME.
@@ -302,7 +318,12 @@ class MacOSSeatbeltEnvironment:
                 continue
         return None, f"sandbox working directory escapes workspace: {resolved}"
 
-    def _safe_environment(self, requested: dict[str, str] | None) -> dict[str, str]:
+    def _safe_environment(
+        self,
+        requested: dict[str, str] | None,
+        *,
+        tmpdir: Path | None = None,
+    ) -> dict[str, str]:
         """Build the complete child environment; never inherit server secrets."""
         path_value = (
             os.pathsep.join(str(p) for p in self._path_entries)
@@ -312,7 +333,7 @@ class MacOSSeatbeltEnvironment:
         environment = {
             "PATH": path_value,
             "HOME": str(Path.home() if self._approved_host_access else self._workspace),
-            "TMPDIR": str(self._workspace),
+            "TMPDIR": str(tmpdir if tmpdir is not None else self._workspace),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "PIP_CONFIG_FILE": os.devnull,
             "NPM_CONFIG_USERCONFIG": os.devnull,
@@ -399,38 +420,50 @@ class MacOSSeatbeltEnvironment:
                 sandbox_backend="seatbelt",
             )
 
-        define_args: list[str] = ["-D", f"WORKSPACE={self._workspace}"]
-        for index, extra_root in enumerate(self._extra_roots):
-            define_args.extend(["-D", f"EXTRA_ROOT_{index}={extra_root}"])
-        for index, ro_root in enumerate(self._share_read_only):
-            define_args.extend(["-D", f"SHARE_RO_{index}={ro_root}"])
-        for index, mount in enumerate(self._cache_mounts):
-            define_args.extend(["-D", f"CACHE_ROOT_{index}={mount.host_path}"])
-        for index, runtime_secret_path in enumerate(self._runtime_secret_paths):
-            define_args.extend(["-D", f"RUNTIME_SECRET_{index}={runtime_secret_path}"])
-        for index, protected_path in enumerate(self._non_delegable_write_paths):
-            define_args.extend(
-                ["-D", f"NON_DELEGABLE_WRITE_{index}={protected_path}"]
-            )
+        with tempfile.TemporaryDirectory(
+            prefix="agent-smith-sb-",
+            ignore_cleanup_errors=True,
+        ) as raw_tmpdir:
+            scratch_tmpdir = Path(raw_tmpdir).resolve()
+            assert_no_control_characters(scratch_tmpdir, label="sandbox tmpdir")
 
-        effective_network = bool(network or self._approved_host_access)
-        wrapped_argv = [
-            _SANDBOX_EXECUTABLE,
-            *define_args,
-            "-p",
-            self._profile(network=effective_network),
-        ]
-        if command is not None:
-            wrapped_argv.extend(["/bin/sh", "-c", command])
-        else:
-            assert argv is not None
-            wrapped_argv.extend(argv)
-        result = await self._host.run_command(
-            argv=wrapped_argv,
-            cwd=resolved_cwd,
-            timeout_seconds=timeout_seconds,
-            env=self._safe_environment(env),
-        )
+            define_args: list[str] = [
+                "-D",
+                f"WORKSPACE={self._workspace}",
+                "-D",
+                f"SANDBOX_TMPDIR={scratch_tmpdir}",
+            ]
+            for index, extra_root in enumerate(self._extra_roots):
+                define_args.extend(["-D", f"EXTRA_ROOT_{index}={extra_root}"])
+            for index, ro_root in enumerate(self._share_read_only):
+                define_args.extend(["-D", f"SHARE_RO_{index}={ro_root}"])
+            for index, mount in enumerate(self._cache_mounts):
+                define_args.extend(["-D", f"CACHE_ROOT_{index}={mount.host_path}"])
+            for index, runtime_secret_path in enumerate(self._runtime_secret_paths):
+                define_args.extend(["-D", f"RUNTIME_SECRET_{index}={runtime_secret_path}"])
+            for index, protected_path in enumerate(self._non_delegable_write_paths):
+                define_args.extend(
+                    ["-D", f"NON_DELEGABLE_WRITE_{index}={protected_path}"]
+                )
+
+            effective_network = bool(network or self._approved_host_access)
+            wrapped_argv = [
+                _SANDBOX_EXECUTABLE,
+                *define_args,
+                "-p",
+                self._profile(network=effective_network, has_tmpdir=True),
+            ]
+            if command is not None:
+                wrapped_argv.extend(["/bin/sh", "-c", command])
+            else:
+                assert argv is not None
+                wrapped_argv.extend(argv)
+            result = await self._host.run_command(
+                argv=wrapped_argv,
+                cwd=resolved_cwd,
+                timeout_seconds=timeout_seconds,
+                env=self._safe_environment(env, tmpdir=scratch_tmpdir),
+            )
         result.sandbox_backend = "seatbelt"
         result.network_used = effective_network
         if not effective_network and result.exit_code not in (None, 0):

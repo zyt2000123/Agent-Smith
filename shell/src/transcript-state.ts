@@ -236,6 +236,7 @@ function activeSkillIndex(blocks: TurnBlock[]): number {
 }
 
 type ToolCallEvent = Extract<StreamEvent, { type: "tool_call" }>;
+type ToolOutputDeltaEvent = Extract<StreamEvent, { type: "tool_output_delta" }>;
 type ToolResultEvent = Extract<StreamEvent, { type: "tool_result" }>;
 
 function appendToolActivityToActiveSkill(blocks: TurnBlock[], event: ToolCallEvent): TurnBlock[] | null {
@@ -347,6 +348,37 @@ function applyToolResultToTurn(turn: TurnEntry, event: ToolResultEvent): TurnEnt
     summary: event.summary || activity.summary,
   }));
   return { ...turn, blocks: skillBlocks ?? applyStandaloneToolResult(blocks, event, state) };
+}
+
+function extractLiveOutputLine(delta: string): string {
+  const lines = delta
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const last = lines[lines.length - 1] ?? "";
+  return last.slice(0, 120);
+}
+
+function applyToolOutputDeltaToTurn(turn: TurnEntry, event: ToolOutputDeltaEvent): TurnEntry {
+  const preview = extractLiveOutputLine(event.delta);
+  if (!preview) return turn;
+  const blocks = turn.blocks;
+  const skillBlocks = updateSkillActivity(blocks, event.id, (activity) =>
+    activity.state === "running" ? { ...activity, summary: preview } : activity,
+  );
+  if (skillBlocks) {
+    return { ...turn, blocks: skillBlocks };
+  }
+  const reversedIndex = [...blocks]
+    .reverse()
+    .findIndex((block) => block.type === "tool" && block.toolCallId === event.id && block.state === "running");
+  if (reversedIndex < 0) return turn;
+  const index = blocks.length - 1 - reversedIndex;
+  const existing = blocks[index];
+  if (existing?.type !== "tool") return turn;
+  const next = [...blocks];
+  next[index] = { ...existing, summary: preview };
+  return { ...turn, blocks: next };
 }
 
 export function createSystemEntry(text: string, tone: SystemTone = "info"): SystemEntry {
@@ -616,6 +648,26 @@ export function applyStreamEvent(entries: TranscriptEntry[], event: StreamEvent)
 
     case "tool_call":
       return updateLastTurn(entries, (turn) => applyToolCallToTurn(turn, event));
+
+    case "tool_output_delta":
+      return updateLastTurn(entries, (turn) => applyToolOutputDeltaToTurn(turn, event));
+
+    case "subagent_progress": {
+      const detail = event.tool
+        ? `${event.label} (${event.agentType}): ${event.tool} [#${event.toolCalls}]`
+        : event.error
+          ? `${event.label}: failed — ${event.error}`
+          : `${event.label} (${event.agentType}): ${event.status}${event.isolation === "worktree" ? " [worktree]" : ""}`;
+      return updateLastTurn(entries, (turn) =>
+        applyToolOutputDeltaToTurn(turn, {
+          type: "tool_output_delta",
+          id: event.callId,
+          name: "sub_agent",
+          stream: "stdout",
+          delta: detail,
+        }),
+      );
+    }
 
     case "tool_result":
       return updateLastTurn(entries, (turn) => applyToolResultToTurn(turn, event));

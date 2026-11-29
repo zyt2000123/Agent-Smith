@@ -126,6 +126,14 @@ class AgentService:
     async def compress_session(self, session_id: str) -> ContextCompressionOut:
         return await self.session_service.compress_session(await self._profile_id(), session_id)
 
+    async def list_checkpoints(self, session_id: str):
+        return await self.session_service.list_checkpoints(await self._profile_id(), session_id)
+
+    async def rewind_session(self, session_id: str, run_id: str | None = None):
+        return await self.session_service.rewind_session(
+            await self._profile_id(), session_id, run_id=run_id
+        )
+
     async def delete_session(
         self,
         session_id: str,

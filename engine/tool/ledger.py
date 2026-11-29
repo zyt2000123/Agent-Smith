@@ -271,3 +271,30 @@ class ToolExecutionLedger:
             connection.commit()
         finally:
             connection.close()
+
+    @classmethod
+    def prune_run(cls, profile_dir: Path, run_id: str) -> int:
+        """Delete persisted idempotency rows for one pruned run_id.
+
+        Returns the number of deleted rows (0 when the database does not exist
+        yet or the run never recorded side-effecting tool calls).
+        """
+        db_path = Path(profile_dir) / "runs" / "tool_executions.sqlite"
+        if not db_path.is_file():
+            return 0
+        connection = sqlite3.connect(str(db_path), timeout=5.0)
+        try:
+            connection.execute("PRAGMA busy_timeout=5000")
+            cursor = connection.execute(
+                "DELETE FROM tool_executions WHERE run_id=?",
+                (run_id,),
+            )
+            deleted = int(cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0)
+            connection.commit()
+            return deleted
+        except sqlite3.OperationalError:
+            # Table may not exist yet on an empty database file.
+            return 0
+        finally:
+            connection.close()
+

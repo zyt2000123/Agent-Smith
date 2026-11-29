@@ -33,6 +33,9 @@ CTX_RETRY_HINT = "_rubric_retry_hint"
 # context, so a resuming run can tell which run produced a checkpoint and
 # whether that run is still alive.
 CTX_RUN_ID = "_run_id"
+# Structured tool-execution evidence captured for the current node attempt,
+# passed into base_gates and node.gate.check() and never checkpointed.
+CTX_NODE_EVIDENCE = "_node_evidence"
 
 # --- skill-facing feedback --------------------------------------------------
 CTX_RUBRIC_FEEDBACK = "rubric_feedback"

@@ -65,7 +65,7 @@ def coerce_gate_result(value: object) -> GateResult:
     return GateResult(verdict, reason, retry_hint=retry_hint, infra_failure=infra_failure)
 
 
-_MAX_GATE_OUTPUT_CHARS = 2000
+_MAX_GATE_OUTPUT_CHARS = 6000
 
 
 def _bounded_gate_output(output: str) -> str:

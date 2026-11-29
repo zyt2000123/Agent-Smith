@@ -21,6 +21,7 @@ import {
   getTokenStats,
   initializeProjectInstructions,
   type LlmConfigInput,
+  listCheckpoints,
   listMcpServers,
   listMessages,
   listObservabilityRuns,
@@ -33,6 +34,7 @@ import {
   type RunImprovementProposal,
   type RunState,
   resolveRunApproval,
+  rewindSession,
   runDoctorProbe,
   type Session,
   type StreamEvent,
@@ -859,6 +861,69 @@ export class NodeBridge {
       this.s.set({ statusLine: "Context compression failed." });
     } finally {
       this.finishRequest(controller);
+    }
+  }
+
+  async listSessionCheckpoints(): Promise<void> {
+    if (this.s.activeChannel === "side") {
+      this.s.set({ statusLine: "Unavailable in side chat. Type /back to return to main first." });
+      return;
+    }
+    const { baseUrl, currentSession } = this.s;
+    if (!currentSession) {
+      this.s.set({ statusLine: "No active session." });
+      return;
+    }
+    try {
+      const checkpoints = await listCheckpoints(baseUrl, currentSession.id);
+      if (checkpoints.length === 0) {
+        this.s.pushSystemLine("No file checkpoints recorded for this session.");
+        this.s.set({ panel: "chat", statusLine: "No checkpoints." });
+        return;
+      }
+      const lines = checkpoints.map(
+        (cp) => `- \`${cp.run_id}\` (${cp.file_count} file${cp.file_count === 1 ? "" : "s"}, ${cp.created_at})`,
+      );
+      this.s.pushSystemLine(`File checkpoints (newest first):\n${lines.join("\n")}\nRun \`/undo\` or \`/undo <run-id>\` to rewind.`);
+      this.s.set({ panel: "chat", statusLine: `${checkpoints.length} checkpoint(s) available.` });
+    } catch (error) {
+      this.s.pushSystemLine(`Failed to list checkpoints: ${errorMessage(error)}`, "error");
+      this.s.set({ statusLine: "Failed to list checkpoints." });
+    }
+  }
+
+  async rewindCurrentSession(runId?: string): Promise<void> {
+    if (this.s.activeChannel === "side") {
+      this.s.set({ statusLine: "Unavailable in side chat. Type /back to return to main first." });
+      return;
+    }
+    const { baseUrl, currentSession, busy } = this.s;
+    if (busy) {
+      this.s.set({ statusLine: "Wait for the current task to finish before rewinding." });
+      return;
+    }
+    if (!currentSession) {
+      this.s.set({ statusLine: "No active session to rewind." });
+      return;
+    }
+    try {
+      const result = await rewindSession(baseUrl, currentSession.id, runId);
+      if (!result.rewound) {
+        const msg = result.reason || "No checkpoint available to rewind.";
+        this.s.pushSystemLine(`Rewind skipped: ${msg}`, "error");
+        this.s.set({ panel: "chat", statusLine: msg });
+        return;
+      }
+      const parts: string[] = [];
+      if (result.restored_files.length > 0) parts.push(`${result.restored_files.length} restored`);
+      if (result.deleted_files.length > 0) parts.push(`${result.deleted_files.length} deleted`);
+      if (result.failed_files.length > 0) parts.push(`${result.failed_files.length} failed`);
+      const detail = parts.length > 0 ? parts.join(", ") : "no files modified";
+      this.s.pushSystemLine(`Rewound run \`${result.run_id ?? "latest"}\`: ${detail}.`);
+      this.s.set({ panel: "chat", statusLine: `Rewound ${result.run_id ?? "latest"} (${detail}).` });
+    } catch (error) {
+      this.s.pushSystemLine(`Rewind failed: ${errorMessage(error)}`, "error");
+      this.s.set({ statusLine: "Rewind failed." });
     }
   }
 

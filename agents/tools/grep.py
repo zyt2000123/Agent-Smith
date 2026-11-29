@@ -27,6 +27,11 @@ TOOL_META = {
                 ),
             },
             "ignore_case": {"type": "boolean", "default": False},
+            "fixed_strings": {
+                "type": "boolean",
+                "description": "Treat pattern as a literal string rather than a regular expression",
+                "default": False,
+            },
             "context_lines": {"type": "integer", "description": "Lines of context (0-5)", "default": 0},
             "files_only": {"type": "boolean", "description": "Only list matching file paths", "default": False},
         },
@@ -41,7 +46,10 @@ TOOL_META = {
 
 MAX_RESULTS = 200
 MAX_LINE_LEN = 500
-EXCLUDED = [".git", "node_modules", "__pycache__", ".venv", "dist", ".build", "*.egg-info"]
+EXCLUDED = [
+    ".git", "node_modules", "__pycache__", ".venv", "dist", ".build", "*.egg-info",
+    "target", ".next", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+]
 # Credential-bearing paths a *directory* walk must never return.  ToolGuard
 # reasons about the path the model names; this tool names a directory and
 # returns the contents of everything beneath it, so read_file's sensitive-file
@@ -168,7 +176,8 @@ def _has_rg() -> bool:
 
 def _execute_sync(
     *, pattern: str, path: str = ".", include: str = "",
-    ignore_case: bool = False, context_lines: int = 0, files_only: bool = False,
+    ignore_case: bool = False, fixed_strings: bool = False,
+    context_lines: int = 0, files_only: bool = False,
     _sensitive_rules: dict | None = None,
 ) -> str:
     # Argument types are validated before use: every one of these reaches either
@@ -180,8 +189,12 @@ def _execute_sync(
         return "Error: path must be a string"
     if include is not None and not isinstance(include, str):
         return "Error: include must be a string"
-    if not isinstance(ignore_case, bool) or not isinstance(files_only, bool):
-        return "Error: ignore_case and files_only must be booleans"
+    if (
+        not isinstance(ignore_case, bool)
+        or not isinstance(files_only, bool)
+        or not isinstance(fixed_strings, bool)
+    ):
+        return "Error: ignore_case, files_only, and fixed_strings must be booleans"
     if isinstance(context_lines, bool) or not isinstance(context_lines, int):
         return "Error: context_lines must be an integer"
 
@@ -213,6 +226,8 @@ def _execute_sync(
     use_rg = _has_rg()
     if use_rg:
         args = ["rg", "--hidden", "--max-columns", str(MAX_LINE_LEN), "--max-count", "50"]
+        if fixed_strings:
+            args.append("-F")
         for e in EXCLUDED + secret_globs:
             # --iglob, not --glob: on a case-insensitive filesystem the exclusion
             # list should suppress the directory however it happens to be typed.
@@ -229,7 +244,7 @@ def _execute_sync(
         args.extend(["-e", pattern] if pattern.startswith("-") else [pattern])
         args.append(resolved)
     else:
-        args = ["grep", "-r", "-E", "--binary-files=without-match"]
+        args = ["grep", "-r", "-F" if fixed_strings else "-E", "--binary-files=without-match"]
         for e in EXCLUDED:
             args.extend(["--exclude-dir", _casefold_glob(e)])
         for e in secret_globs:
@@ -270,7 +285,10 @@ def _execute_sync(
         if not lines:
             return f"No matches found for: {pattern}"
 
-    engine = "rg" if use_rg else "grep -E"
+    if use_rg:
+        engine = "rg -F" if fixed_strings else "rg"
+    else:
+        engine = "grep -F" if fixed_strings else "grep -E"
     total = len(lines)
     lines = [l[:MAX_LINE_LEN] + "…" if len(l) > MAX_LINE_LEN else l for l in lines[:MAX_RESULTS]]
     header = f"# grep ({engine}): {min(total, MAX_RESULTS)} results"
@@ -281,7 +299,8 @@ def _execute_sync(
 
 async def execute(
     *, pattern: str, path: str = ".", include: str = "",
-    ignore_case: bool = False, context_lines: int = 0, files_only: bool = False,
+    ignore_case: bool = False, fixed_strings: bool = False,
+    context_lines: int = 0, files_only: bool = False,
     _sensitive_rules: dict | None = None,
 ) -> str:
     return await asyncio.to_thread(
@@ -290,6 +309,7 @@ async def execute(
         path=path,
         include=include,
         ignore_case=ignore_case,
+        fixed_strings=fixed_strings,
         context_lines=context_lines,
         files_only=files_only,
         _sensitive_rules=_sensitive_rules,

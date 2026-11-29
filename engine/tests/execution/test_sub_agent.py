@@ -1370,3 +1370,215 @@ async def test_parent_budget_exhaustion_cancels_pending_and_running_sub_agents(
     assert all(not o.ok for o in outcomes)
     assert llm.calls <= 4
 
+
+@pytest.mark.asyncio
+async def test_sub_agent_emits_live_progress_events_through_react_loop(
+    tmp_path: Path,
+) -> None:
+    """Running sub_agent inside react_event_loop streams live SUBAGENT_PROGRESS before TOOL_CALL_RESULT."""
+    from engine.execution.events import EventType
+    from engine.execution.orchestration.builtin_tools import bind_sub_agent_tool
+    from engine.execution.react.react_loop import react_event_loop
+
+    agents_dir = tmp_path / "agents"
+    (agents_dir / "subagents").mkdir(parents=True, exist_ok=True)
+    _write_type(agents_dir / "subagents", "worker", tools=["echo_tool"])
+
+    class _ChildToolThenReplyLLM:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def chat(self, messages, tools=None, prefix_cache_key=None, *, max_tokens=None):
+            self._calls += 1
+            if self._calls == 1:
+                return ChatResponse(
+                    tool_calls=[
+                        ToolCallData(id="child-tc-1", name="echo_tool", arguments={"text": "ping"})
+                    ]
+                )
+            return ChatResponse(text="child report complete")
+
+    class _ParentCallsSubAgentLLM:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def chat(self, messages, tools=None, prefix_cache_key=None, *, max_tokens=None):
+            self._calls += 1
+            if self._calls == 1:
+                return ChatResponse(
+                    tool_calls=[
+                        ToolCallData(
+                            id="parent-sub-1",
+                            name="sub_agent",
+                            arguments={
+                                "tasks": [
+                                    {
+                                        "agent_type": "worker",
+                                        "prompt": "echo ping",
+                                        "label": "pinger",
+                                    }
+                                ]
+                            },
+                        )
+                    ]
+                )
+            return ChatResponse(text="all done")
+
+    registry = _loaded_registry()
+    async def _echo(text: str) -> str:
+        return f"echo:{text}"
+    registry.register(
+        "echo_tool",
+        "Echo text",
+        {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+        _echo,
+    )
+    child_llm = _ChildToolThenReplyLLM()
+    services = _services(registry, child_llm)
+    bind_sub_agent_tool(services, agents_dir)
+
+    events = [
+        ev
+        async for ev in react_event_loop(
+            _ParentCallsSubAgentLLM(),
+            [{"role": "user", "content": "delegate"}],
+            registry,
+        )
+    ]
+
+    progress_indices = [
+        idx for idx, ev in enumerate(events) if ev.type is EventType.SUBAGENT_PROGRESS
+    ]
+    result_indices = [
+        idx
+        for idx, ev in enumerate(events)
+        if ev.type is EventType.TOOL_CALL_RESULT and ev.data.get("id") == "parent-sub-1"
+    ]
+    assert progress_indices, "Expected live SUBAGENT_PROGRESS events"
+    assert len(result_indices) == 1
+    assert max(progress_indices) < result_indices[0]
+    statuses = [events[idx].data.get("status") for idx in progress_indices]
+    assert "started" in statuses
+    assert "tool_call" in statuses
+    assert "completed" in statuses
+    assert all(events[idx].data.get("call_id") == "parent-sub-1" for idx in progress_indices)
+
+
+@pytest.mark.asyncio
+async def test_sub_agent_worktree_isolation_keeps_parent_clean_and_cleans_up(
+    tmp_path: Path,
+) -> None:
+    """isolation='worktree' runs writes inside a temporary git worktree, returns diff, and cleans up."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True, capture_output=True)
+    tracked = repo / "app.py"
+    tracked.write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "app.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    spec_dir = tmp_path / "specs"
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    _write_type(spec_dir, "editor", tools=["write_file"])
+    catalog = SubAgentCatalog.load(spec_dir)
+
+    seen_paths: list[Path] = []
+
+    async def write_file(path: str, content: str) -> str:
+        target = Path(path)
+        seen_paths.append(target)
+        target.write_text(content, encoding="utf-8")
+        return f"wrote {target}"
+
+    registry = ToolRegistry()
+    registry.register(
+        "write_file",
+        "Write file",
+        {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"],
+        },
+        write_file,
+        is_write_tool=True,
+        permission_level="write",
+        approval_policy="never",
+        side_effect="write",
+        path_args=("path",),
+    )
+    registry.bind_working_directory(repo)
+
+    from engine.safety.rules import SafetyConfig
+    from engine.safety.tool_guard import ToolGuard
+
+    guard = ToolGuard(
+        ROOT / "agents" / "safety" / "dangerous_commands.json",
+        tool_registry=registry.definitions(),
+    )
+    guard.set_working_directory(repo)
+    guard.configure_safety(
+        SafetyConfig.from_profile_config(
+            {
+                "safety": {
+                    "rules": [
+                        {"id": "allow-wt-write", "action": "allow", "tools": ["write_file"]}
+                    ]
+                }
+            }
+        )
+    )
+    registry.bind_tool_guard(guard)
+
+    class _WriteRelFileLLM:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        async def chat(self, messages, tools=None, prefix_cache_key=None, *, max_tokens=None):
+            self._calls += 1
+            if self._calls == 1:
+                return ChatResponse(
+                    tool_calls=[
+                        ToolCallData(
+                            id="w-1",
+                            name="write_file",
+                            arguments={"path": "app.py", "content": "VALUE = 42\n"},
+                        )
+                    ]
+                )
+            return ChatResponse(text="Updated VALUE to 42.")
+
+    outcomes = await run_sub_agents(
+        [SubAgentTask("editor", "set VALUE=42", label="wt-edit", isolation="worktree")],
+        catalog=catalog,
+        llm=_WriteRelFileLLM(),
+        tool_registry=registry,
+        tool_guard=guard,
+    )
+
+    assert len(outcomes) == 1
+    out = outcomes[0]
+    assert out.ok, out.error
+    assert out.isolation == "worktree"
+    assert "VALUE = 42" in out.worktree_diff
+    assert "Isolated worktree changes" in out.summary
+    # Parent working tree and parent ToolGuard were NOT mutated
+    assert tracked.read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert guard.file_guard._working_dir == repo.resolve()
+    # Temp worktree path was distinct from parent repo and cleaned up in finally
+    assert len(seen_paths) == 1
+    assert seen_paths[0].resolve() != tracked.resolve()
+    assert not seen_paths[0].parent.exists()
+    wt_list = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert wt_list.count("worktree ") == 1
+
+

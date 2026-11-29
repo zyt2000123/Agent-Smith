@@ -2,11 +2,12 @@
 
 This file is the working brief for Claude or any coding agent operating in this repository.
 
-**Trust code over docs.** `docs/` has not been kept in sync with refactors. When
-this file and the code disagree, the code wins — and fix this file. Count things
-by the consumer's criterion, never by directory listing: `engine/tool/registry.py`
-accepts a tool only if it defines `TOOL_META` + `execute`; a skill counts only if
-its directory holds a top-level `SKILL.md`.
+**Trust code over docs.** Authoritative design docs live under `docs/` (see
+`docs/README.md`), but when this file or `docs/` and the code disagree, the code
+wins — and fix the docs. Count things by the consumer's criterion, never by
+directory listing: `engine/tool/registry.py` accepts a tool only if it defines
+`TOOL_META` + `execute`; a skill counts only if its directory holds a top-level
+`SKILL.md`.
 
 ## 1. What This Project Is
 
@@ -69,6 +70,18 @@ Agent Role / Style / Workflow, Tool Usage Policy, Available Tools, Available
 Skills, Learned User Context, Global Instructions, Project Instructions,
 Identity Guidance, Evaluation Safety Guidance (conditional), Output Style,
 Memory Governance, Durable Memory, Runtime Context, Engine Runtime Control.
+Dynamic context fitting (`engine/context/fitting.py`) tracks write/external
+actions that slide out of the window in an in-memory `DroppedActionLedger`
+(`engine/context/action_ledger.py`), while `TaskBudget`
+(`engine/execution/task_budget.py`) enforces unified per-turn token, wall-clock,
+and USD cost ceilings across main and delegated calls.
+
+Within a ReAct turn, statically pure read-only tool calls batch concurrently up
+to 8 (`engine/execution/react/tool_batch.py`) while write/serial/network/private
+calls act as strict barriers. Active runs accept mid-turn user steering via
+`STEERING_BROKER` (`engine/execution/steering.py`, `/steer`), and users can open
+an ephemeral read-only `/side` chat (`Ctrl+\`, `/promote`) anchored to a
+redacted parent snapshot without mutating the main session.
 
 Memory is two rendered views and nothing else: `context.md` (user
 collaboration) and `memory/durable.md` (project). Both are budget-capped by
@@ -128,21 +141,26 @@ Plus `shell/` as the terminal frontend (Ink/React, calls server over HTTP).
 
 | Layer | Directory | Source lines (non-test) | Responsibility |
 |---|---|---|---|
-| Infrastructure | `common/` | 1.1k | Paths, SQLite connection, YAML read/write, hash chain. Zero business logic. |
-| Execution | `engine/` | 25.3k | Agent framework: LLM, pipeline + ReAct, memory, skills, tools, safety, observability. Zero platform knowledge. |
-| Content | `agents/` | 9.9k | Smith identity seed, pipelines, gates, conditions, tools, skills, hooks. Pure content. |
-| Platform | `server/` | 6.1k | FastAPI. Orchestration, session/agent lifecycle, 35 HTTP endpoints (34 router + `/api/health`). |
-| Terminal UI | `shell/` | 10.7k TS | Ink shell. Calls server over HTTP, auto-starts the backend. |
+| Infrastructure | `common/` | 2.1k | Paths, SQLite connection, YAML read/write, hash chain, Vault credential store, sensitive rules SSoT. Zero business logic. |
+| Execution | `engine/` | 38.0k | Agent framework: LLM, pipeline + ReAct, sub-agents (`worktree` isolation + live progress), memory, skills, tools (eager core schemas + `FileSnapshot` checkpoints), safety (guard/audit/taint/rules), OS sandbox (Seatbelt/bwrap/doctor + live stdout/stderr streaming), observability. Zero platform knowledge. |
+| Content | `agents/` | 10.9k | Smith identity seed, pipelines, gates, conditions, tools, skills, subagents, hooks, safety rules. Pure content. |
+| Platform | `server/` | 7.6k | FastAPI. Orchestration, session/side-session/checkpoint-rewind/agent/auto-task lifecycle, 48 HTTP/SSE endpoints (47 router endpoints across `agent`/`config`/`vault` + `/api/health`). |
+| Terminal UI | `shell/` | 12.8k TS | Ink shell (`smith`, `smith doctor`). Dual-channel TUI (`/side`), `/undo` checkpoint rewind, live tool/sub-agent progress, steering, approval cards, auto-starts the backend. |
 
 Rules:
 
 - `engine/` must not know FastAPI, HTTP, or agent instance management
+- `engine/sandbox/` must not import `engine/safety/` or `server/`; shared sensitive-path
+  rules live in `common/sensitive_rules.py`
 - `agents/` gates, conditions, and tools import nothing from other layers — the
   tool registry loads its `.py` files via `exec_module`, so the contract is
   `TOOL_META` + `execute`, not types, and a path constant cannot be shared into
-  them. The one sanctioned exception is `agents/smith/hooks/`: hooks implement
-  the `engine.execution.hooks` ABCs and may read `common` for the data root.
-  Both boundaries are test-enforced (`engine/tests/skill/test_skill_chain.py`).
+  them (sensitive-path rules are injected at runtime as plain data via
+  `common/sensitive_rules.py::export_tool_rule_bundle()`). The one sanctioned
+  exception is `agents/smith/hooks/`: hooks implement the
+  `engine.execution.hooks` ABCs and may read `common` for the data root. Both
+  boundaries are test-enforced (`engine/tests/architecture/test_architecture_boundaries.py`,
+  `engine/tests/skill/test_skill_chain.py`).
 - `server/app/routers/` stays thin — extract params, call service, return result
 - `server/app/` is the FastAPI application package; keep this conventional layout
 - `agents/smith/` is where Smith's built-in identity seed lives
@@ -150,11 +168,12 @@ Rules:
 - `engine/observability/` and `engine/execution/orchestration/run_state.py`
   share `~/.agent-smith/runs/`: the observability index holds `<id>.summary.json`,
   the state store holds `<id>.json`. Retention lives with observability but
-  deletes both, so it goes through `RunStateStore.prune()` rather than building
-  the path itself — the state store owns the filename *and* the refusal to
-  delete a run that is still executing. A consequence worth knowing:
-  `AGENT_SMITH_OBSERVABILITY_*` therefore also bounds how long a finished run
-  stays resumable.
+  deletes both (and prunes the corresponding run entries from
+  `ToolExecutionLedger` via `ToolExecutionLedger.prune_run()`), so it goes
+  through `RunStateStore.prune()` rather than building the path itself — the
+  state store owns the filename *and* the refusal to delete a run that is still
+  executing. A consequence worth knowing: `AGENT_SMITH_OBSERVABILITY_*`
+  therefore also bounds how long a finished run stays resumable.
 
 `common/paths.py` is the single source of truth for the runtime data root
 (`~/.agent-smith`, created `0o700`/`0o600`; a pre-existing directory keeps the
@@ -165,21 +184,26 @@ anchors its non-bypassable platform-write protection on it.
 
 | Area | Key Files |
 |---|---|
-| Terminal entry | `shell/bin/smith.js` → `shell/src/index.tsx` |
+| Terminal entry | `shell/bin/smith.js` → `shell/src/index.tsx`, `shell/src/doctor.ts` |
 | Backend spawn | `shell/src/dev-server.ts` (runs `uv run uvicorn app.main:app`) |
 | Engine assembly | `server/app/services/engine_runtime.py` |
 | Agent lifecycle | `server/app/services/agent_profile_service.py` |
-| Chat + execution | `server/app/services/session_service.py` |
+| Chat + execution | `server/app/services/session_service.py` (main + `/side` + `/steer` + `/undo`) |
+| Vault & sandbox API | `server/app/routers/vault.py`, `server/app/routers/config.py` |
 | Run lifecycle | `engine/execution/orchestration/lifecycle.py` |
 | Agent dispatch | `engine/execution/orchestration/agent_loop.py` |
-| ReAct loop | `engine/execution/react/react_loop.py` |
+| ReAct + concurrency | `engine/execution/react/react_loop.py`, `.../react/react_helpers.py`, `.../react/tool_batch.py` |
+| Steering + budget | `engine/execution/steering.py`, `engine/execution/task_budget.py` |
 | Task routing | `engine/execution/routing/task_router.py`, `engine/identity/catalog.py` |
 | Pipeline + skill chain | `engine/execution/pipeline/pipeline.py`, `.../skill_chain.py` |
-| Prompt assembly | `engine/context/assembler.py` |
-| Tool policy | `engine/safety/tool_policy.py` (hard guard before soft challenge) |
+| Context + ledger | `engine/context/assembler.py`, `.../fitting.py`, `.../action_ledger.py` |
+| Tool policy + safety | `engine/safety/tool_policy.py`, `tool_guard.py`, `audit_log.py`, `rules.py`, `taint.py`, `approval.py`, `fact_gate.py` |
+| Tool snapshots + ledger | `engine/tool/registry.py`, `engine/tool/snapshot.py`, `engine/tool/ledger.py` |
+| OS Sandbox + doctor | `engine/sandbox/{config,factory,host,macos_seatbelt,linux_bwrap,preflight,doctor}.py` |
 | **Hook system** | `engine/execution/hooks/` (framework), `agents/smith/hooks/` (built-in implementations) |
 | **Sub-agents** | `engine/execution/subagent/` (framework), `agents/subagents/*.yaml` (types), `agents/tools/sub_agent.py` (provider) |
-| Data root | `common/paths.py` |
+| **Eval harness** | `engine/tests/eval/{cases,harness,run_eval}.py`, `engine/tests/eval/baseline.json` |
+| Data root & Vault | `common/paths.py`, `common/vault.py`, `common/sensitive_rules.py`, `common/hash_chain.py` |
 | Smith profile seed | `agents/smith/` |
 | **End-to-end map** | `docs/architecture/11-全链路白盒地图.md` — one turn from input to output, node by node, and what each node records |
 
@@ -273,13 +297,21 @@ conversation that runs to completion and returns only its final report. The
 parent pays the tokens of a summary, not of a transcript. A sub-agent has no
 memory, no session, no profile record, and cannot ask the user anything.
 
+> **Current status (implemented, opt-in / disabled by default):** `sub_agent` is
+> registered in `_BUILTIN_PROVIDER_FILENAMES` and wired by `bind_sub_agent_tool()`
+> (not `hidden`), but it is intentionally omitted from `agents/smith/config.yaml`
+> (`tools.enabled`) and `agents/identities/coding.yaml`. To enable it for a
+> runtime install, add `sub_agent` to `~/.agent-smith/agent/config.yaml`
+> `tools.enabled`.
+
 ```
 Smith ──sub_agent(tasks=[…])──▶ run_sub_agents()
                                     │  asyncio.gather, Semaphore(max_parallel)
                     ┌───────────────┼───────────────┐
                     ▼               ▼               ▼
               fresh ReAct     fresh ReAct     fresh ReAct
-              ScopedToolRegistry per declared type, shared ToolGuard
+              ScopedToolRegistry + forked ToolGuard / SessionTaintStore
+              SubAgentScopedBudget nested under BatchTokenLedger + TaskBudget
                     └───────────────┼───────────────┘
                                     ▼
                         one rendered report ──▶ Smith's conversation
@@ -384,9 +416,17 @@ rather than failing the task.
   yield a type with none.
 - **Binding is idempotent.** Appending the catalogue unconditionally
   duplicated it in the tool's public description on every extra bind.
-- **Parallel tasks must not overlap on files.** Concurrent edits are
-  last-write-wins and nothing detects the clash; the tool description tells
-  the parent to give each task a disjoint scope.
+- **Parallel tasks and write isolation.** By default (`isolation: shared`),
+  parallel tasks share the working tree and must target disjoint files. Tasks
+  (or YAML types) may opt into `isolation: worktree`, which creates a detached
+  `git worktree`, binds both `ScopedToolRegistry` and the forked `ToolGuard`'s
+  `FileGuard` to that isolated checkout, captures `git status` + `git diff`
+  into `SubAgentOutcome.worktree_diff`, and removes the worktree in `finally`.
+- **Live progress visibility.** While `sub_agent` executes, `runner.py` emits
+  structured `SUBAGENT_PROGRESS` events (`started`, `tool_call`, `completed`,
+  `failed`) bridged into the parent ReAct SSE stream so the terminal UI shows
+  real-time delegated activity without leaking child transcripts into parent
+  context.
 
 Tests: `engine/tests/execution/test_sub_agent.py`.
 
@@ -447,23 +487,30 @@ hand off or implement.
 ```bash
 cd server && uv run --with pytest --with pytest-asyncio pytest
 cd engine && uv run --with pytest --with pytest-asyncio pytest
+cd engine && uv run python -m tests.eval.run_eval --mode replay
 cd shell && npm run build && npm test
+python3 docs/check-links.py
 cd server && uv run uvicorn app.main:app --port 8000
 ```
 
-Current baseline (macOS): engine 1211 passed (0 skipped), server 247 passed
-(5 skipped), shell 303 passed (not re-measured this change). The engine's
+Current test inventory: engine 1,371 tests (including 26-case replay eval suite
+across 8 categories; 1 Linux `bwrap` test skipped on macOS), server 280 tests
+(33 files; 5 skipped), shell 41 test files (~327 test cases). The engine's
 Seatbelt skips appear on Linux only; every one carries
 `@pytest.mark.skipif(sys.platform != "darwin")`, so on macOS they run instead.
 A Seatbelt test *failing* rather than skipping on Linux means that marker is
 missing — add it.
 
-`shell` has 12 auth-dependent tests that fail on a container with no
-`~/.agent-smith/auth_token`: they call the real `localAuthHeaders`, which reads
-that file. Create it (`mkdir -p ~/.agent-smith && printf token > ~/.agent-smith/auth_token
-&& chmod 600 ~/.agent-smith/auth_token`) to run the whole suite green, or treat
-them as environment noise — they fail identically on `main`, not as a regression
-from your change.
+Environment notes:
+- `shell` has 12 auth-dependent tests that fail on a container with no
+  `~/.agent-smith/auth_token`: they call the real `localAuthHeaders`, which
+  reads that file. Create it (`mkdir -p ~/.agent-smith && printf token > ~/.agent-smith/auth_token
+  && chmod 600 ~/.agent-smith/auth_token`) to run the whole suite green, or
+  treat them as environment noise.
+- On machines with a fake-IP TUN DNS proxy (e.g. `198.18.0.0/15`), tests that
+  exercise `validate_llm_base_url` against `*.example` or `api.anthropic.com`
+  will fail with `LLM base_url must not target a private or local IP address`
+  because SSRF validation rejects non-global resolved IPs.
 
 ## 10. Not Implemented Yet
 

@@ -127,6 +127,7 @@ class ToolCallData:
     id: str
     name: str
     arguments: dict[str, Any]
+    malformed_error: str | None = None
 
 
 @dataclass
@@ -142,6 +143,10 @@ class ChatResponse:
     # The model that actually served the call, as reported by the provider;
     # empty when the provider omits it (callers fall back to the config model).
     model: str = ""
+    # Verbatim provider thinking blocks (e.g. Anthropic ``thinking`` with
+    # ``signature`` and ``redacted_thinking`` with ``data``) required for
+    # multi-turn tool-use replay when extended thinking is enabled.
+    thinking_blocks: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def has_tool_calls(self) -> bool:

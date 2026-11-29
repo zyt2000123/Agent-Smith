@@ -1146,6 +1146,8 @@ def test_context_usage_reports_which_fitting_actions_ran():
 
     async def run():
         llm = FakeLLM([ChatResponse(text="done")], stream_chunks=["done"])
+        llm.context_window = 10_000
+        llm.context_window_declared = True
         conversation: list[dict] = [
             {"role": "user", "content": "hello"},
             {
@@ -2322,3 +2324,196 @@ def test_wire_messages_never_contain_private_engine_keys():
             assert not any(str(k).startswith("_") for k in msg.keys()), (
                 f"private engine key leaked onto wire message: {list(msg.keys())}"
             )
+
+
+def test_react_event_loop_exposes_eager_tool_schemas_on_first_turn() -> None:
+    """Eager tools appear immediately while non-eager tools stay behind get_tool_schema."""
+    async def read_file(path: str) -> str:
+        return f"content:{path}"
+
+    async def delete_file(path: str) -> str:
+        return f"deleted:{path}"
+
+    async def run():
+        registry = ToolRegistry(
+            lazy_tool_schemas=True,
+            eager_tool_names={"read_file"},
+        )
+        registry.register(
+            "read_file",
+            "Read a file",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            read_file,
+        )
+        registry.register(
+            "delete_file",
+            "Delete a file",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            delete_file,
+        )
+        llm = FakeLLM([
+            ChatResponse(tool_calls=[ToolCallData(
+                id="r1", name="read_file", arguments={"path": "notes.txt"},
+            )]),
+            ChatResponse(text="done"),
+        ])
+        events = [event async for event in _react_event_loop(
+            llm, [{"role": "user", "content": "Read notes"}], registry,
+        )]
+        return llm, events
+
+    llm, events = asyncio.run(run())
+    turn1_names = [tool["function"]["name"] for tool in llm.chat_calls[0]["tools"]]
+    turn2_names = [tool["function"]["name"] for tool in llm.chat_calls[1]["tools"]]
+    assert turn1_names == ["read_file", "get_tool_schema"]
+    # Calling an eager tool must not mutate or duplicate the tools list (prompt cache stays stable).
+    assert turn2_names == turn1_names
+    assert any(event.type is EventType.TEXT_DELTA for event in events)
+
+
+def test_react_event_loop_omits_loader_when_all_enabled_tools_are_eager() -> None:
+    async def read_file(path: str) -> str:
+        return f"content:{path}"
+
+    async def run():
+        registry = ToolRegistry(
+            lazy_tool_schemas=True,
+            eager_tool_names={"read_file"},
+        )
+        registry.register(
+            "read_file",
+            "Read a file",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            read_file,
+        )
+        llm = FakeLLM([ChatResponse(text="ok")])
+        async for _ in _react_event_loop(
+            llm, [{"role": "user", "content": "hi"}], registry,
+        ):
+            pass
+        return llm
+
+    llm = asyncio.run(run())
+    assert [tool["function"]["name"] for tool in llm.chat_calls[0]["tools"]] == ["read_file"]
+
+
+def test_react_event_loop_records_read_evidence_for_fact_gate(tmp_path) -> None:
+    """After read_file succeeds in ReAct, edit_file on the same file skips FactGate."""
+    target = tmp_path / "cfg.py"
+    target.write_text("PORT = 8080\n", encoding="utf-8")
+    edits: list[str] = []
+
+    async def read_file(path: str) -> str:
+        return target.read_text(encoding="utf-8")
+
+    async def edit_file(path: str) -> str:
+        edits.append(path)
+        return "edited"
+
+    async def run():
+        registry = ToolRegistry()
+        registry.register(
+            "read_file",
+            "Read a file",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            read_file,
+            path_args=("path",),
+        )
+        registry.register(
+            "edit_file",
+            "Edit a file",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            edit_file,
+            is_write_tool=True,
+            side_effect="write",
+            path_args=("path",),
+        )
+        gate = FactGate(
+            FactGateContext(session_id="s1", turn_id="t1"),
+            enabled=True,
+            tool_registry=registry.definitions(),
+        )
+        llm = FakeLLM([
+            ChatResponse(tool_calls=[
+                ToolCallData(id="r1", name="read_file", arguments={"path": str(target)}),
+            ]),
+            ChatResponse(tool_calls=[
+                ToolCallData(id="e1", name="edit_file", arguments={"path": str(target)}),
+            ]),
+            ChatResponse(text="updated"),
+        ])
+        events = [event async for event in _react_event_loop(
+            llm,
+            [{"role": "user", "content": "update cfg"}],
+            registry,
+            fact_gate=gate,
+        )]
+        return events
+
+    events = asyncio.run(run())
+    assert edits == [str(target)]
+    preflight_events = [
+        ev for ev in events
+        if ev.type is EventType.TOOL_CALL_RESULT and ev.data.get("preflight")
+    ]
+    assert preflight_events == []
+
+
+def test_react_event_loop_streams_tool_output_delta_before_tool_result() -> None:
+    """Serial tool execution emits live TOOL_OUTPUT_DELTA events before TOOL_CALL_RESULT."""
+    import sys
+    from engine.sandbox import LocalExecutionEnvironment
+
+    async def run_shell(command: str) -> str:
+        res = await LocalExecutionEnvironment().run_command(
+            argv=[sys.executable, "-c", command]
+        )
+        return res.stdout
+
+    async def run():
+        registry = ToolRegistry()
+        registry.register(
+            "shell",
+            "Run python snippet",
+            {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+            run_shell,
+            is_write_tool=True,
+            side_effect="destructive",
+        )
+        snippet = (
+            "import sys, time; "
+            "sys.stdout.write('chunk-a\\n'); sys.stdout.flush(); "
+            "time.sleep(0.05); "
+            "sys.stdout.write('chunk-b\\n'); sys.stdout.flush()"
+        )
+        llm = FakeLLM([
+            ChatResponse(tool_calls=[
+                ToolCallData(id="sh-1", name="shell", arguments={"command": snippet}),
+            ]),
+            ChatResponse(text="done"),
+        ])
+        return [
+            event
+            async for event in _react_event_loop(
+                llm,
+                [{"role": "user", "content": "run it"}],
+                registry,
+            )
+        ]
+
+    events = asyncio.run(run())
+    delta_indices = [
+        idx for idx, ev in enumerate(events)
+        if ev.type is EventType.TOOL_OUTPUT_DELTA and ev.data.get("id") == "sh-1"
+    ]
+    result_indices = [
+        idx for idx, ev in enumerate(events)
+        if ev.type is EventType.TOOL_CALL_RESULT and ev.data.get("id") == "sh-1"
+    ]
+    assert delta_indices, "Expected at least one TOOL_OUTPUT_DELTA event"
+    assert len(result_indices) == 1
+    assert max(delta_indices) < result_indices[0]
+    combined = "".join(events[i].data["delta"] for i in delta_indices)
+    assert "chunk-a" in combined and "chunk-b" in combined
+
+

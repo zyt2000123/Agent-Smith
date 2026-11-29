@@ -603,3 +603,41 @@ def test_git_ops_runs_through_the_environment_end_to_end(tmp_path: Path) -> None
 
     assert not result.is_error, result.content
     assert result.content.startswith("[exit_code=0]")
+
+
+def test_local_environment_streams_output_deltas_before_exit() -> None:
+    from engine.sandbox import use_output_delta_callback
+
+    chunks: list[tuple[str, str, float]] = []
+
+    def on_delta(stream: str, text: str) -> None:
+        chunks.append((stream, text, time.monotonic()))
+
+    script = (
+        "import sys, time; "
+        "sys.stdout.write('step-1\\n'); sys.stdout.flush(); "
+        "time.sleep(0.12); "
+        "sys.stderr.write('warn-2\\n'); sys.stderr.flush(); "
+        "time.sleep(0.05); "
+        "sys.stdout.write('step-3\\n'); sys.stdout.flush()"
+    )
+
+    async def run() -> CommandResult:
+        with use_output_delta_callback(on_delta):
+            return await LocalExecutionEnvironment().run_command(
+                argv=[sys.executable, "-c", script],
+            )
+
+    result = asyncio.run(run())
+    assert result.exit_code == 0
+    assert "step-1" in result.stdout and "step-3" in result.stdout
+    assert "warn-2" in result.stderr
+    stdout_text = "".join(text for stream, text, _ in chunks if stream == "stdout")
+    stderr_text = "".join(text for stream, text, _ in chunks if stream == "stderr")
+    assert "step-1" in stdout_text and "step-3" in stdout_text
+    assert "warn-2" in stderr_text
+    # First chunk arrived noticeably before the final chunk (proves live streaming, not post-exit flush)
+    first_ts = next(ts for stream, text, ts in chunks if stream == "stdout" and "step-1" in text)
+    last_ts = next(ts for stream, text, ts in chunks if stream == "stdout" and "step-3" in text)
+    assert last_ts - first_ts >= 0.08
+

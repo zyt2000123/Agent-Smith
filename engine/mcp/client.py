@@ -287,56 +287,66 @@ class StdioMCPTransport:
             total_bytes = 0
             loop = asyncio.get_running_loop()
             deadline = loop.time() + MAX_MCP_REQUEST_SECONDS
-            while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    # Same reasoning as the byte cap below: we abandon the read
-                    # mid-stream, so the next request would desynchronize.
-                    self._framing_broken = True
-                    raise RuntimeError("MCP stdio response exceeded maximum total time")
-                try:
-                    line = await asyncio.wait_for(
-                        self._process.stdout.readline(),
-                        timeout=min(30, remaining),
-                    )
-                except asyncio.TimeoutError:
-                    # The last read is capped by whatever is left of the
-                    # deadline, so it expires first.  A genuine stall (nothing
-                    # for 30s) keeps surfacing as TimeoutError; only the
-                    # whole-request ceiling becomes the total-time error.
-                    if loop.time() >= deadline:
+            try:
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        # Same reasoning as the byte cap below: we abandon the read
+                        # mid-stream, so the next request would desynchronize.
                         self._framing_broken = True
-                        raise RuntimeError(
-                            "MCP stdio response exceeded maximum total time"
-                        ) from None
-                    raise
-                except ValueError as exc:
-                    # Over the buffer limit readline() raises a bare
-                    # ValueError.  Unlike the HTTP transport -- which is
-                    # stateless per request and so cannot poison the next one
-                    # -- the rest of the oversized message keeps arriving on
-                    # this shared pipe, and a later request would read a
-                    # fragment of it and either mis-pair a response or fail to
-                    # parse one.  Retire the transport instead of leaving the
-                    # session with a connection that silently lies.
-                    self._framing_broken = True
-                    raise RuntimeError("MCP stdio response exceeds maximum size") from exc
-                if not line:
-                    raise RuntimeError("MCP server closed stdout unexpectedly")
-                total_bytes += len(line)
-                if total_bytes > MAX_MCP_SSE_STREAM_BYTES:
-                    # We abandon the read mid-stream, so any bytes the server
-                    # is still writing would desynchronize the next request.
-                    self._framing_broken = True
-                    raise RuntimeError("MCP stdio response stream exceeds maximum total size")
-                resp = _parse_json_object(
-                    line.decode(),
-                    label="MCP stdio response",
-                )
-                if resp.get("id") != request_id:
-                    log.debug("Ignoring MCP message while waiting for id %s: %s", request_id, resp)
-                    continue
-                break
+                        await self._send_cancel_best_effort(request_id, reason="timeout")
+                        raise RuntimeError("MCP stdio response exceeded maximum total time")
+                    try:
+                        line = await asyncio.wait_for(
+                            self._process.stdout.readline(),
+                            timeout=min(30, remaining),
+                        )
+                    except asyncio.TimeoutError:
+                        # The last read is capped by whatever is left of the
+                        # deadline, so it expires first.  A genuine stall (nothing
+                        # for 30s) keeps surfacing as TimeoutError; only the
+                        # whole-request ceiling becomes the total-time error.
+                        await self._send_cancel_best_effort(request_id, reason="timeout")
+                        if loop.time() >= deadline:
+                            self._framing_broken = True
+                            raise RuntimeError(
+                                "MCP stdio response exceeded maximum total time"
+                            ) from None
+                        raise
+                    except ValueError as exc:
+                        # Over the buffer limit readline() raises a bare
+                        # ValueError.  Unlike the HTTP transport -- which is
+                        # stateless per request and so cannot poison the next one
+                        # -- the rest of the oversized message keeps arriving on
+                        # this shared pipe, and a later request would read a
+                        # fragment of it and either mis-pair a response or fail to
+                        # parse one.  Retire the transport instead of leaving the
+                        # session with a connection that silently lies.
+                        self._framing_broken = True
+                        raise RuntimeError("MCP stdio response exceeds maximum size") from exc
+                    if not line:
+                        raise RuntimeError("MCP server closed stdout unexpectedly")
+                    total_bytes += len(line)
+                    if total_bytes > MAX_MCP_SSE_STREAM_BYTES:
+                        # We abandon the read mid-stream, so any bytes the server
+                        # is still writing would desynchronize the next request.
+                        self._framing_broken = True
+                        raise RuntimeError("MCP stdio response stream exceeds maximum total size")
+                    resp = _parse_json_object(
+                        line.decode(),
+                        label="MCP stdio response",
+                    )
+                    if resp.get("id") != request_id:
+                        _emit_mcp_progress(resp)
+                        log.debug("Ignoring MCP message while waiting for id %s: %s", request_id, resp)
+                        continue
+                    break
+            except asyncio.CancelledError:
+                # readline() is cancellation-safe (unconsumed bytes stay in the
+                # StreamReader buffer) and a late response for this id is skipped
+                # by the next request's id check, so the pipe stays usable.
+                await self._send_cancel_best_effort(request_id, reason="cancelled")
+                raise
 
         if "error" in resp:
             raise RuntimeError(f"MCP error: {resp['error']}")
@@ -344,6 +354,25 @@ class StdioMCPTransport:
             resp.get("result", {}),
             label="MCP result",
         )
+
+    async def _send_cancel_best_effort(self, request_id: int, *, reason: str) -> None:
+        process = self._process
+        if process is None or process.stdin is None:
+            return
+        if getattr(process.stdin, "is_closing", lambda: False)():
+            return
+        try:
+            await asyncio.shield(
+                asyncio.wait_for(
+                    self.send_notification(
+                        "notifications/cancelled",
+                        {"requestId": request_id, "reason": reason},
+                    ),
+                    timeout=0.5,
+                )
+            )
+        except BaseException:
+            log.debug("best-effort MCP stdio cancel notification failed", exc_info=True)
 
     async def send_notification(self, method: str, params: dict) -> None:
         if self._process is None or self._process.stdin is None:
@@ -421,6 +450,22 @@ class StreamableHTTPMCPTransport:
             raise RuntimeError("httpx is required for Streamable HTTP MCP transport") from exc
         self._client = httpx.AsyncClient(timeout=self._timeout)
 
+    async def _send_cancel_best_effort(self, request_id: int, *, reason: str) -> None:
+        if self._client is None:
+            return
+        try:
+            await asyncio.shield(
+                asyncio.wait_for(
+                    self.send_notification(
+                        "notifications/cancelled",
+                        {"requestId": request_id, "reason": reason},
+                    ),
+                    timeout=1.0,
+                )
+            )
+        except BaseException:
+            log.debug("best-effort MCP HTTP cancel notification failed", exc_info=True)
+
     async def send_request(self, method: str, params: dict) -> dict:
         if self._client is None:
             raise RuntimeError("MCP HTTP transport not connected")
@@ -433,32 +478,41 @@ class StreamableHTTPMCPTransport:
             "method": method,
             "params": params,
         }
-        async with self._client.stream(
-            "POST",
-            self._url,
-            json=message,
-            headers=self._request_headers(
-                accept="application/json, text/event-stream",
-                include_protocol=method != "initialize",
-            ),
-        ) as response:
-            if response.status_code == 404 and self._session_id:
-                # The server discarded our session.  Drop the stale id so the
-                # next request can re-initialize instead of replaying it into a
-                # 404 forever, and raise a typed error the pool can evict on.
-                self._session_id = None
-                raise MCPSessionExpiredError("MCP HTTP session expired")
-            response.raise_for_status()
-            self._capture_session(response.headers)
+        try:
+            async with self._client.stream(
+                "POST",
+                self._url,
+                json=message,
+                headers=self._request_headers(
+                    accept="application/json, text/event-stream",
+                    include_protocol=method != "initialize",
+                ),
+            ) as response:
+                if response.status_code == 404 and self._session_id:
+                    # The server discarded our session.  Drop the stale id so the
+                    # next request can re-initialize instead of replaying it into a
+                    # 404 forever, and raise a typed error the pool can evict on.
+                    self._session_id = None
+                    raise MCPSessionExpiredError("MCP HTTP session expired")
+                response.raise_for_status()
+                self._capture_session(response.headers)
 
-            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip()
-            if content_type == "text/event-stream":
-                resp = await _response_from_sse_stream(response, request_id)
-            else:
-                resp = _parse_json_object(
-                    (await _read_bounded_response(response)).decode(),
-                    label="MCP HTTP response",
-                )
+                content_type = response.headers.get("content-type", "").split(";", 1)[0].strip()
+                if content_type == "text/event-stream":
+                    resp = await _response_from_sse_stream(response, request_id)
+                else:
+                    resp = _parse_json_object(
+                        (await _read_bounded_response(response)).decode(),
+                        label="MCP HTTP response",
+                    )
+        except asyncio.CancelledError:
+            if method != "initialize":
+                await self._send_cancel_best_effort(request_id, reason="cancelled")
+            raise
+        except Exception as exc:
+            if method != "initialize" and _is_timeout_error(exc):
+                await self._send_cancel_best_effort(request_id, reason="timeout")
+            raise
 
         if resp.get("id") != request_id:
             raise RuntimeError(f"MCP HTTP response id mismatch: {resp.get('id')!r} != {request_id!r}")
@@ -744,6 +798,52 @@ def _content_to_text(content: Any) -> str:
     return "\n".join(parts)
 
 
+def _is_timeout_error(exc: BaseException) -> bool:
+    """True for builtin timeouts and httpx's ``TimeoutException`` family.
+
+    httpx timeouts do not subclass ``TimeoutError``, and httpx is imported
+    lazily, so match on the class hierarchy name instead of importing it.
+    """
+    if isinstance(exc, TimeoutError):
+        return True
+    return any(cls.__name__ == "TimeoutException" for cls in type(exc).__mro__)
+
+
+def _emit_mcp_progress(message: dict) -> None:
+    """Forward MCP ``notifications/progress`` events to the active tool stream."""
+    if message.get("method") != "notifications/progress":
+        return
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return
+    try:
+        from engine.sandbox import get_output_delta_callback
+
+        callback = get_output_delta_callback()
+    except Exception:
+        return
+    if callback is None:
+        return
+
+    progress = params.get("progress")
+    total = params.get("total")
+    text = params.get("message")
+    parts: list[str] = []
+    if isinstance(progress, (int, float)) and not isinstance(progress, bool):
+        if isinstance(total, (int, float)) and not isinstance(total, bool) and total > 0:
+            parts.append(f"{progress}/{total}")
+        else:
+            parts.append(str(progress))
+    if isinstance(text, str) and text.strip():
+        parts.append(text.strip()[:240])
+    if not parts:
+        return
+    try:
+        callback("stdout", f"[mcp progress] {' — '.join(parts)}\n")
+    except Exception:
+        log.debug("MCP progress delta callback failed", exc_info=True)
+
+
 async def _response_from_sse_stream(response: Any, request_id: int) -> dict:
     async for payload in _iter_sse_data_stream(response):
         if not payload:
@@ -751,6 +851,7 @@ async def _response_from_sse_stream(response: Any, request_id: int) -> dict:
         message = _parse_json_object(payload, label="MCP SSE response")
         if message.get("id") == request_id:
             return message
+        _emit_mcp_progress(message)
         log.debug("Ignoring MCP SSE message while waiting for id %s: %s", request_id, message)
     raise RuntimeError(f"MCP SSE stream ended before response id {request_id}")
 

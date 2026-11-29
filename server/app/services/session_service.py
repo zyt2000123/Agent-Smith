@@ -340,6 +340,36 @@ class SessionService:
             raise HTTPException(404, "Session not found")
         return SessionOut(**row)
 
+    async def list_checkpoints(self, agent_id: str, session_id: str) -> list[dict]:
+        owned = await self.session_repo.get_owned(session_id, agent_id)
+        if owned is None:
+            raise HTTPException(404, "Session not found")
+        from engine.tool.snapshot import get_snapshot
+
+        try:
+            snap = get_snapshot(session_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return snap.list_checkpoints()
+
+    async def rewind_session(
+        self,
+        agent_id: str,
+        session_id: str,
+        *,
+        run_id: str | None = None,
+    ) -> dict:
+        owned = await self.session_repo.get_owned(session_id, agent_id)
+        if owned is None:
+            raise HTTPException(404, "Session not found")
+        from engine.tool.snapshot import get_snapshot
+
+        try:
+            snap = get_snapshot(session_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return snap.rewind_run(run_id)
+
     async def _cleanup_session_resources(self, session_id: str) -> None:
         from common import config as common_config
         from engine.safety.taint import delete_session_taint
@@ -1001,6 +1031,26 @@ class SessionService:
                     # credential shapes the trace store redacts so secrets never
                     # stream to the client.
                     yield sse("tool_call", {"id": ev.data.get("id", ""), "name": ev.data.get("name", ""), "hint": _redact_secrets_in_text(str(hint))[:120]})
+                elif t == "tool_output_delta":
+                    raw_delta = str(ev.data.get("delta") or "")
+                    if raw_delta:
+                        yield sse("tool_output_delta", {
+                            "id": ev.data.get("id", ""),
+                            "name": ev.data.get("name", ""),
+                            "stream": ev.data.get("stream", "stdout"),
+                            "delta": _redact_secrets_in_text(raw_delta),
+                        })
+                elif t == "subagent_progress":
+                    yield sse("subagent_progress", {
+                        "call_id": str(ev.data.get("call_id") or ""),
+                        "label": _redact_secrets_in_text(str(ev.data.get("label") or ""))[:120],
+                        "agent_type": str(ev.data.get("agent_type") or "")[:64],
+                        "status": str(ev.data.get("status") or "")[:32],
+                        "tool": str(ev.data.get("tool") or "")[:64],
+                        "tool_calls": int(ev.data.get("tool_calls") or 0),
+                        "isolation": str(ev.data.get("isolation") or "shared")[:32],
+                        "error": _redact_secrets_in_text(str(ev.data.get("error") or ""))[:200],
+                    })
                 elif t == "tool_call_result":
                     presentation = ev.data.get("presentation")
                     result_summary = ev.data.get("reason") or ev.data.get("content", "")[:120]

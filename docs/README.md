@@ -2,7 +2,7 @@
 
 ## 本章结论
 
-每个主题只有一篇正本。当前基线为 **2026-08-31 的 `main`（`a094162`）**：每条断言都能追溯到源码路径或测试，追不到的一律标为“计划中”。被取代的旧稿在 [`archive/`](archive)，不是当前事实。
+每个主题只有一篇正本。当前基线为 **最新 `main`（`1215fcd`）**：每条断言都能追溯到源码路径或测试，追不到的一律标为“计划中”。被取代的旧稿在 [`archive/`](archive)，不是当前事实。
 
 写作与维护契约见 [00 · 文档阅读指南与表达规范](00-文档阅读指南与表达规范.md)。
 
@@ -75,27 +75,27 @@ graph LR
 
 | 文档 | 讲什么 | 事实来源 |
 | --- | --- | --- |
-| [20 · Agent Loop](subsystems/20-Agent-Loop.md) | 三条执行路径、ReAct 单轮形状、三套预算、27 种事件、崩溃恢复、管线门禁 | `engine/execution/` |
+| [20 · Agent Loop](subsystems/20-Agent-Loop.md) | 三条执行路径、ReAct 单轮与只读工具并发、流式工具输出、中途 Steering、统一 `TaskBudget`、33 种事件、崩溃恢复、管线门禁 | `engine/execution/` |
 | [21 · 记忆系统](subsystems/21-记忆系统.md) | 两个视图、证据日志、变更集编译、三道程序裁决、双游标与 Dream、git 快照 | `engine/memory/` |
-| [22 · 上下文治理](subsystems/22-上下文治理.md) | 16 层提示词与信任标签、预算推导、`fit_request` 五步阶梯、三种压缩 | `engine/context/` |
-| [23 · 工具与安全](subsystems/23-工具与安全.md) | 20 个工具的能力矩阵、八道关卡、31 条危险规则、Seatbelt、哈希链审计 | `agents/tools/`、`engine/{tool,safety,sandbox}/` |
-| [24 · 子 Agent 委派](subsystems/24-子Agent委派.md) | 三个已装配类型、能力信封、扇出上限、turn/token 双预算、八条不变量 | `engine/execution/subagent/` |
+| [22 · 上下文治理](subsystems/22-上下文治理.md) | 16 层提示词与信任标签、预算推导、`fit_request` 五步阶梯、三种压缩、`DroppedActionLedger` | `engine/context/` |
+| [23 · 工具与安全](subsystems/23-工具与安全.md) | 20 个工具的能力矩阵、核心工具 schema 常驻、写前快照与回滚、八道关卡、31 条危险规则、声明式规则/污点追踪/Vault、Seatbelt/bwrap、哈希链审计 | `agents/tools/`、`engine/{tool,safety,sandbox}/` |
+| [24 · 子 Agent 委派](subsystems/24-子Agent委派.md) | 三个已装配类型、能力信封、实时进度流、`worktree` 写隔离、扇出上限、turn/token 双预算、不变量 | `engine/execution/subagent/` |
 | [25 · LLM 集成](subsystems/25-LLM集成.md) | 配置怎么解析成一次请求、适配器、流式归一化、用量记账、录制回放 | `engine/llm/` |
 | [26 · MCP 集成](subsystems/26-MCP集成.md) | 两种传输、协议协商、工具名归一化、连接池、四道故障边界 | `engine/mcp/` |
 | [27 · 可观测性](subsystems/27-可观测性.md) | 一次运行留下什么档案、防篡改、脱敏、事故分类、改进建议 | `engine/observability/` |
 | [28 · 身份与路由](subsystems/28-身份与路由.md) | 声明式身份档案、纯词法路由、`RouteDecision` | `engine/identity/`、`engine/execution/routing/` |
 | [29 · Skill 技能系统](subsystems/29-Skill技能系统.md) | `SKILL.md` 怎么被发现、启用、执行并移交上下文 | `engine/skill/` |
-| [30 · Sandbox 执行环境](subsystems/30-Sandbox执行环境.md) | 子进程管理、输出上限、取消、macOS Seatbelt 约束 | `engine/sandbox/` |
+| [30 · Sandbox 执行环境](subsystems/30-Sandbox执行环境.md) | 子进程管理与实时输出流、macOS Seatbelt 与 Linux `bwrap`、按调用网络门控、硬链接预检、`smith doctor` | `engine/sandbox/` |
 
 ### layers —— 每层做什么
 
-| 文档 | 讲什么 | 规模 |
+| 文档 | 讲什么 | 规模（非测试源码） |
 | --- | --- | --- |
-| [40 · Common](layers/40-Common.md) | 路径根、YAML、SQLite 连接、审计哈希链。零业务逻辑 | 1.3k 行 |
-| [41 · Engine](layers/41-Engine.md) | 执行框架总览、模块地图、核心契约、Hook 框架、非目标 | 28k 行 |
-| [42 · Agents](layers/42-Agents.md) | 身份/管线/技能/工具/子 Agent 类型/hook 的内容契约 | 10.2k 行 |
-| [43 · Server](layers/43-Server.md) | 34 个路由端点 + `/api/health`、13 个 service、并发、调度器、鉴权 | 6.4k 行 |
-| [44 · Shell](layers/44-Shell.md) | Ink/React 终端 UI、SSE 事件投影、后端守护、审批交互 | 16.5k 行 TS |
+| [40 · Common](layers/40-Common.md) | 路径根、YAML、SQLite 连接、审计哈希链、Vault 凭据库、敏感规则 SSoT。零业务逻辑 | 2.1k 行 |
+| [41 · Engine](layers/41-Engine.md) | 执行框架总览、模块地图、核心契约、Hook 框架、非目标 | 38.0k 行 |
+| [42 · Agents](layers/42-Agents.md) | 身份/管线/技能/工具/子 Agent 类型/hook 的内容契约 | 10.9k 行 |
+| [43 · Server](layers/43-Server.md) | 47 个路由端点 + `/api/health`（含 checkpoints/rewind）、14 个 service、并发、`/side`、调度器、鉴权 | 7.6k 行 |
+| [44 · Shell](layers/44-Shell.md) | Ink/React 终端 UI、双通道 `/side`、`/undo` 回滚、实时工具/子 Agent 进度、Steering、`smith doctor`、SSE 事件投影、后端守护 | 12.8k 行 TS（含测试 19.7k） |
 
 ### project —— 项目治理
 
@@ -140,13 +140,13 @@ graph LR
 ## 当前能力边界
 
 - Smith 是单个本地常驻 Agent；`coding` 是声明式身份与流程，不是独立进程。
-- Smith 可把范围明确的工作委派给**临时子 Agent**（隔离执行、只回摘要、无记忆/无
+- Smith 可把范围明确的工作委派给**临时子 Agent**（隔离执行、支持 `worktree` 写隔离与实时进度、只回摘要、无记忆/无
   session/无 profile 记录）。它不是第二个常驻 Agent，也不构成多 Agent 路由。
   **注意**：该能力已实现但未列入 profile 的 `tools.enabled`，默认对模型不可见——
   见 [24 · 子 Agent 委派](subsystems/24-子Agent委派.md)开头的状态说明。
 - 记忆是两个整体注入的视图，**没有**查询期检索、索引或 embedding。曾有的 episode
   与向量层已于 `b71be4b`（2026-08-08）移除。
-- Shell 是 Ink/React 终端客户端；`main` 上没有桌面端。
-- Server 注册 `agent` 与 `config` 两组带鉴权的本地 API，外加一个免鉴权的
-  `/api/health` 探活端点；不存在插件管理、团队会话或知识库 HTTP API。
+- Shell 是 Ink/React 终端客户端（`smith` 与 `smith doctor`）；`main` 上没有桌面端。
+- Server 注册 `agent`、`config` 与 `vault` 三组带鉴权的本地 API，外加一个免鉴权的
+  `/api/health` 探活端点（共 48 个端点）；不存在插件管理、团队会话或知识库 HTTP API。
 - Smith 是 MCP client，支持 stdio 与 streamable HTTP；它不对外提供 MCP server。

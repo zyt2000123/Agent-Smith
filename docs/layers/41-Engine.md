@@ -51,66 +51,68 @@ provider / LLM → ExecutionEvent → RunStateStore + observability + memory hoo
 
 | 阶段 | 输入 | 输出与副作用 | 上游调用者 | 下游依赖 | 失败语义 |
 | --- | --- | --- | --- | --- | --- |
-| 生命周期 | request、runtime context/services | Run、事件流、终态持久化 | Server 或可信嵌入层 | 路由、执行、状态存储 | 取消与遗留活跃 Run 转为可恢复状态 |
-| 上下文 | history、项目/用户指令、记忆、预算 | 已拟合 messages | lifecycle | assembler、compression、budget | 超预算时压缩或裁剪，而非无界增长 |
-| 路由 | identity catalog、请求文本、可选强制 skill | direct ReAct 或 pipeline 决策 | lifecycle | identity、skill、pipeline | 无匹配走默认 identity；缺失 pipeline skill 回落直连 ReAct |
-| 执行 | messages、tools、LLM、node 条件 | token/tool/text/gate 事件 | route decision | ReAct、SkillChain | 预算、模型终止、gate 失败与用户暂停都有显式终态 |
-| 工具 | schema、参数、run context | 允许、拒绝、挑战或审批后的结果 | ReAct / skill | policy、guard、approval、provider | 拒绝不执行；挑战需重新取证；审批按 `run_id` 绑定 |
+| 生命周期 | request、runtime context/services | Run、事件流、统一 `TaskBudget`、终态持久化 | Server 或可信嵌入层 | 路由、执行、状态存储 | 取消与遗留活跃 Run 转为可恢复状态 |
+| 上下文 | history、项目/用户指令、记忆、预算 | 已拟合 messages、`DroppedActionLedger` | lifecycle | assembler、compression、budget、action_ledger | 超预算时压缩或裁剪，滑出的副作用动作记入账本 |
+| 路由 | identity catalog、请求文本、可选强制 skill | direct ReAct 或 pipeline 决策 | lifecycle | identity、skill、pipeline | 无匹配走默认 identity；缺失 pipeline skill 时保留管线并在节点内回落 ReAct |
+| 执行 | messages、tools、LLM、node 条件 | token/tool/text/gate/steering/budget 事件 | route decision | ReAct（含纯只读工具并发）、SkillChain、SubAgent | 预算、模型终止、gate 失败与用户暂停都有显式终态 |
+| 工具 | schema、参数、run context | 允许、拒绝、挑战或审批后的结果 | ReAct / skill | policy、guard（含 rules/taint）、approval、sandbox、provider | 拒绝不执行；挑战需重新取证；审批按 `run_id` 与 `ApprovalScope` 绑定 |
 | 收敛 | 事件流、run metadata | trace、摘要、记忆候选、资源关闭 | lifecycle | observability、memory、hooks | 失败与不完整状态也必须记录，不伪装为成功 |
 
 ## 模块地图
 
 | 模块 | 责任 | 代表文件 |
 | --- | --- | --- |
-| `execution/` | Run 生命周期、事件、编排、pipeline、ReAct 与恢复 | `orchestration/lifecycle.py`、`react/react_loop.py` |
-| `execution/routing/` | 请求到 identity route 的确定性路由 + 可选 LLM 兜底 | `task_router.py`（`route_task` + `route_task_with_llm`） |
+| `execution/` | Run 生命周期、33 种事件（含 `TOOL_OUTPUT_DELTA`、`SUBAGENT_PROGRESS`）、编排、pipeline、ReAct（含只读并发）、中途 Steering、统一 `TaskBudget` 与恢复 | `orchestration/lifecycle.py`、`react/react_loop.py`、`react/react_helpers.py`、`react/tool_batch.py`、`steering.py`、`task_budget.py` |
+| `execution/routing/` | 请求到 identity route 的纯词法路由（无 LLM 兜底） | `task_router.py`（`route_task`） |
+| `execution/subagent/` | 声明式临时子 Agent 类型目录、实时进度流、`git worktree` 写隔离与隔离扇出执行器 | `catalog.py`、`runner.py` |
 | `execution/hooks/` | 工具生命周期 Hook 与 engine 扩展 Hook 两套框架 | `tool/{interface,loader,manager}.py`、`extension/manager.py` |
-| `context/` | Prompt 装配、预算、历史压缩与上下文 fitting | `assembler.py`、`budget.py`、`compression.py`、`fitting.py` |
+| `context/` | Prompt 装配、预算、历史压缩、上下文 fitting 与滑出动作账本 | `assembler.py`、`budget.py`、`compression.py`、`fitting.py`、`action_ledger.py` |
 | `identity/` | YAML identity 解析、校验和关键词路由 | `catalog.py` |
-| `llm/` | Provider 无关契约、adapter、配置和使用量 | `port.py`、`client.py`、`factory.py` |
-| `tool/` | 工具 schema、注册、调用账本和截断 | `registry.py`、`schema.py`、`ledger.py` |
-| `skill/` | SKILL.md 发现、启用状态与执行 | `loader.py`、`registry.py`、`executor.py` |
-| `safety/` | 工具策略、文件/命令 guard、审批与事实检查 | `tool_guard.py`、`approval.py` |
-| `memory/` | 证据日志、两视图编译与审核、Dream 清理和维护调度 | `store.py`、`compile.py`、`maintenance.py` |
+| `llm/` | Provider 无关契约、adapter、配置、使用量与录制回放 | `port.py`、`client.py`、`factory.py`、`replay.py` |
+| `tool/` | 工具 schema（含核心工具常驻）、注册、Vault 边界替换、调用账本（支持 `prune_run` 联动清理）、写前快照/回滚与截断 | `registry.py`、`interface.py`、`ledger.py`、`snapshot.py` |
+| `skill/` | SKILL.md 发现、启用状态、版本化存储与执行 | `loader.py`、`registry.py`、`store.py`、`executor.py` |
+| `safety/` | 工具策略、文件/命令 guard、哈希链审计日志与会话白名单、声明式规则、重复调用保护、会话污点、审批与证据感知事实检查 | `tool_guard.py`、`audit_log.py`、`rules.py`、`taint.py`、`approval.py`、`fact_gate.py` |
+| `sandbox/` | 跨平台 OS 沙箱（macOS Seatbelt / Linux `bwrap`）、实时 stdout/stderr 输出流回调、配置、硬链接预检与 `doctor` 探针 | `config.py`、`factory.py`、`host.py`、`macos_seatbelt.py`、`linux_bwrap.py`、`preflight.py`、`doctor.py` |
+| `memory/` | 证据日志、两视图编译与审核、Dream 清理、git 快照和维护调度 | `store.py`、`compile.py`、`dream.py`、`maintenance.py` |
 | `mcp/` | stdio/streamable HTTP client 与 session pool | `client.py`、`config.py`、`session_pool.py` |
-| `observability/` | Run trace、摘要、健康、事故与诊断投影 | `recorder.py`、`projections.py` |
+| `observability/` | 哈希链 Run trace、摘要、健康、事故、诊断与只读改进建议 | `recorder.py`、`projections.py`、`reader.py` |
 
 ## 模块设计：每一层解决什么问题
 
 ### `execution/`：把一次任务变成可恢复的事件流
 
-`execution/` 将“请求正在运行”建模为有身份、有工作目录、有状态和终态原因的 Run，而不是一次无状态的模型调用。`lifecycle.py` 负责创建、终结和恢复；`orchestration/agent_loop.py` 根据路由选择执行方式；`react/` 只负责单步的模型—工具循环；`pipeline/` 只负责多步流程和 gate。
+`execution/` 将“请求正在运行”建模为有身份、有工作目录、有状态、有硬预算和终态原因的 Run，而不是一次无状态的模型调用。`lifecycle.py` 负责创建、终结和恢复；`orchestration/agent_loop.py` 根据路由选择执行方式；`react/` 负责单步的模型—工具循环与纯只读工具并发（`tool_batch.py`）；`pipeline/` 负责多步流程和 gate；`steering.py` 与 `task_budget.py` 分别提供中途纠偏与统一硬预算；`subagent/` 负责隔离委派。
 
 | 项目 | 说明 |
 | --- | --- |
-| 为什么存在 | 让取消、恢复、SSE 展示、审计与内存处理都围绕同一个 Run 发生。 |
+| 为什么存在 | 让取消、恢复、中途纠偏、预算控制、SSE 展示、审计与内存处理都围绕同一个 Run 发生。 |
 | 输入 | `EngineRequest`、可信 `RuntimeContext`、归属资源的 `RuntimeServices`。 |
 | 输出 | 有序 `ExecutionEvent` 与持久化终态/checkpoint。 |
 | 谁调用它 | Server 的 runtime 装配层或测试中的可信嵌入调用方。 |
-| 它调用谁 | context、identity、ReAct、SkillChain、Run state、hooks、observability、memory。 |
+| 它调用谁 | context、identity、ReAct、SkillChain、SubAgent、Run state、hooks、observability、memory。 |
 | 如何失败 | 取消、预算耗尽、provider 错误、gate 阻塞和无效恢复都以显式事件/状态结束。 |
 
 ### `context/`：把有限 token 预算分配给最可信的信息
 
-`context/assembler.py` 以信任层组装 prompt，而不是简单拼接历史。它将 Agent role/style/workflow、工具策略、可用能力、用户/项目指令、identity guidance 和条件化安全规则分层；`budget.py` 与 `compression.py` 在超限时压缩和裁剪。其核心构思是：上下文既是能力输入，也是安全边界，不能由一段未验证的历史文本无限扩张。
+`context/assembler.py` 以信任层组装 prompt，而不是简单拼接历史。它将 Agent role/style/workflow、工具策略、可用能力、用户/项目指令、identity guidance 和条件化安全规则分层；`budget.py`、`compression.py`、`fitting.py` 与 `action_ledger.py` 在超限时压缩、裁剪并记录滑出窗口的写/外部动作。其核心构思是：上下文既是能力输入，也是安全边界，不能由一段未验证的历史文本无限扩张。
 
 | 项目 | 说明 |
 | --- | --- |
 | 输入 | history、指令层、可用 tools/skills、记忆视图、模型预算。 |
-| 输出 | 可发送给模型的 messages，以及可观测的 context usage。 |
+| 输出 | 可发送给模型的 messages、`DroppedActionLedger` 瞬态摘要，以及可观测的 context usage。 |
 | 上游 / 下游 | lifecycle 提供可信运行环境；ReAct/LLM 消费已拟合消息。 |
 | 失败与边界 | 优先压缩工具输出与历史；仍超限时硬裁剪，保留必要的头尾与活跃请求。 |
 
 ### `identity/` 与 `routing/`：声明式选择工作流，而非启动另一个 Agent
 
-`identity/catalog.py` 从 YAML 加载默认 identity 和按关键词、示例、优先级声明的 routes；`task_router.py` 将请求解析为 route decision。其构思是把“该任务适合什么约束和流程”放在可审查内容层，而不把判断散落在 Shell 或 prompt 中。`coding` 是能力档案和 pipeline 路由，不是第二个执行实体。
+`identity/catalog.py` 从 YAML 加载默认 identity 和按关键词、示例、优先级声明的 routes；`task_router.py` 以纯词法规则将请求解析为 route decision（无 LLM 兜底分类器）。其构思是把“该任务适合什么约束和流程”放在可审查内容层，而不把判断散落在 Shell 或 prompt 中。`coding` 是能力档案和 pipeline 路由，不是第二个执行实体。
 
 | 项目 | 说明 |
 | --- | --- |
 | 输入 | 请求文本、可选 identity/skill、identity catalog。 |
 | 输出 | 默认 direct ReAct、显式 skill 或带 pipeline 的 route decision。 |
 | 上游 / 下游 | lifecycle 调用；agent loop 和 SkillChain 消费。 |
-| 失败与边界 | 无匹配走默认 identity；关键词边界和受限屈折避免误匹配；缺失链路能力整条回落 direct ReAct。 |
+| 失败与边界 | 无匹配走默认 identity；关键词边界和受限屈折避免误匹配；管线单节点缺技能时在该节点内回落 ReAct 并保留门禁。 |
 
 ### `react/`：以单一事件协议驱动模型—工具闭环
 
@@ -192,9 +194,7 @@ provider / LLM → ExecutionEvent → RunStateStore + observability + memory hoo
 
 ### 路由与流程
 
-`IdentityCatalog` 从 `agents/identities/*.yaml` 加载唯一默认 identity 和可选 routes。每条 route 包含关键词、示例、优先级与可选 pipeline；英文关键词使用词边界和受限屈折匹配，避免 `git` 命中 `digital` 一类误路由。
-
-确定性匹配之外还有一层可选的 LLM 兜底：`route_task_with_llm()` 在关键词/示例 miss 且 `allow_llm_fallback=True` 时，让模型从**已声明的** route token（`identity:route`）或 `DIRECT` 中选择一个，不能臆造 identity 或 pipeline；该兜底默认关闭——自动路由处在交互关键路径上，不应为每条普通消息隐藏一次模型往返。
+`IdentityCatalog` 从 `agents/identities/*.yaml` 加载唯一默认 identity 和可选 routes。每条 route 包含关键词、示例、优先级与可选 pipeline；英文关键词使用词边界和受限屈折匹配，避免 `git` 命中 `digital` 一类误路由。路由由 `route_task()` 纯确定性完成（不引入额外 LLM 分类往返），未命中时回落到默认 identity 的 direct ReAct。
 
 `run_agent_stream()` 有三条互斥路径：
 

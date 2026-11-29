@@ -1,7 +1,7 @@
 # 09 · Server API 层
 
-> **定位**：`server/` 6.4k 行——34 个路由端点 + `/api/health`、13 个 service、并发控制、自动任务调度器、本地鉴权。
-> **适合**：要加端点的人；想理解"一个 6k 行的后端怎么撑起完整 Agent 生命周期"的人。
+> **定位**：`server/` 7.6k 行——47 个路由端点 + `/api/health`（共 48 个）、14 个 service、并发控制、`/side` 旁路会话、文件快照回滚与 `/steer`、自动任务调度器、Vault 与本地鉴权。
+> **适合**：要加端点的人；想理解"一个 7.6k 行的后端怎么撑起完整 Agent 生命周期"的人。
 
 ---
 
@@ -10,12 +10,14 @@
 ```mermaid
 flowchart TD
     SH["Shell / 任何本地客户端"] -->|"Bearer auth_token"| MW["CORS + require_auth"]
-    MW --> R1["routers/agent.py<br/>31 端点 · 278 行"]
-    MW --> R2["routers/config.py<br/>3 端点 · 105 行"]
+    MW --> R1["routers/agent.py<br/>39 端点 · 380 行"]
+    MW --> R2["routers/config.py<br/>5 端点 · 144 行"]
+    MW --> R3["routers/vault.py<br/>3 端点 · 51 行"]
     HE["/api/health<br/>免鉴权"] -.-> MAIN["main.py"]
 
-    R1 --> SVC["services/ · 13 个"]
+    R1 --> SVC["services/ · 14 个"]
     R2 --> SVC
+    R3 --> SVC
     SVC --> REPO["infrastructure/repositories/<br/>3 个仓库"]
     SVC --> ENG["engine/"]
     REPO --> DB[("SQLite · 8 张表")]
@@ -26,11 +28,11 @@ flowchart TD
     style SVC fill:#e8f5e9
 ```
 
-**路由极薄**：`agent.py` 的 31 个端点只占 278 行（另有 `config.py` 3 个端点 105 行），平均每个端点 9 行——取参、调 service、返回。所有逻辑在 service 层。
+**路由极薄**：`agent.py`（39 端点，380 行）、`config.py`（5 端点，144 行）、`vault.py`（3 端点，51 行）平均每个端点约 10–15 行——取参、调 service、返回。所有逻辑在 service 层。
 
 ---
 
-## 2. 端点全表
+## 2. 端点全表（共 48 个）
 
 ### 2.1 Agent 档案（2）
 
@@ -39,17 +41,23 @@ flowchart TD
 | GET | `/api/agent` | 取 Agent 档案 |
 | POST | `/api/agent/ensure` | 幂等创建档案（201） |
 
-### 2.2 会话（7）
+### 2.2 会话、旁路会话、快照回滚与 Steering（13）
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
-| GET | `/api/agent/sessions` | 会话列表 |
-| POST | `/api/agent/sessions` | 建会话（201） |
+| GET | `/api/agent/sessions` | 会话列表（默认不含 side） |
+| POST | `/api/agent/sessions` | 建主会话（201） |
+| POST | `/api/agent/sessions/side` | 建独立只读 `/side` 会话（201） |
+| POST | `/api/agent/sessions/{id}/side` | 挂载到主会话的 `/side` 旁路会话（继承污点与脱敏快照） |
+| POST | `/api/agent/sessions/{side_id}/promote` | 将 `/side` 会话晋升为主会话 |
 | PATCH | `/api/agent/sessions/{id}/model` | 切换模型档案 |
 | POST | `/api/agent/sessions/{id}/compress` | 压缩并持久化上下文 |
-| DELETE | `/api/agent/sessions/{id}` | 删会话（204） |
+| DELETE | `/api/agent/sessions/{id}` | 删会话（204，可选 `?expected_kind=main\|side`，主会话级联删子 side） |
 | GET | `/api/agent/sessions/{id}/messages` | 消息列表 |
-| **POST** | **`/api/agent/sessions/{id}/messages/stream`** | **主入口：SSE 事件流** |
+| **POST** | **`/api/agent/sessions/{id}/messages/stream`** | **主入口：SSE 事件流（含 `tool_output_delta`、`subagent_progress`）** |
+| POST | `/api/agent/sessions/{id}/steer` | 向活跃 Run 注入中途纠偏（拒绝时 409） |
+| GET | `/api/agent/sessions/{id}/checkpoints` | 列出该会话按 Run 归档的写前文件检查点 |
+| POST | `/api/agent/sessions/{id}/rewind` | 按 `run_id`（缺省为最近一次写入 Run）回滚文件改动 |
 
 ### 2.3 技能 / MCP / 项目指令（4）
 
@@ -60,12 +68,14 @@ flowchart TD
 | GET | `/api/agent/mcp` | MCP 服务器与工具 |
 | PUT | `/api/agent/project-instructions` | 生成项目 `.smith/SMITH.md` 模板 |
 
-### 2.4 记忆与用量（2）
+### 2.4 记忆、用量与 Doctor 诊断（4）
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
 | GET | `/api/agent/memory/status` | 记忆维护状态 |
 | GET | `/api/agent/token-stats` | Token 用量看板 |
+| GET | `/api/agent/doctor` | 静态环境与沙箱诊断（`run_probes=False`） |
+| POST | `/api/agent/doctor/probe` | 含 8 项活体沙箱探测的完整诊断（45s 超时 → 504） |
 
 ### 2.5 可观测（7）
 
@@ -84,7 +94,7 @@ flowchart TD
 | 方法 | 路径 | 作用 |
 |---|---|---|
 | GET | `/api/agent/runs/{id}` | 运行状态 |
-| POST | `/api/agent/runs/{id}/resume` | 恢复被中断的运行 |
+| POST | `/api/agent/runs/{id}/resume` | 恢复被中断的运行（SSE） |
 | POST | `/api/agent/runs/{id}/approval` | **提交审批结果** |
 
 ### 2.7 自动任务（6）
@@ -100,13 +110,18 @@ flowchart TD
 
 **`trigger` 返回 202 而不是 200**——因为它启动一个脱离的后台运行，不等结果。
 
-### 2.8 配置（3）+ 健康（1）
+### 2.8 配置（5）+ Vault（3）+ 健康（1）
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
-| GET | `/api/config/llm` | 读配置（**不含 `api_key`**） |
+| GET | `/api/config/llm` | 读 LLM 配置（**不含 `api_key`**） |
 | GET | `/api/config/llm/models` | 发现可用模型 |
-| POST | `/api/config/llm` | 写配置 |
+| POST | `/api/config/llm` | 写 LLM 配置 |
+| GET | `/api/config/sandbox` | 读用户级沙箱配置（`SandboxProfileConfig`） |
+| PATCH | `/api/config/sandbox` | 增量更新沙箱配置（拒绝宽泛/凭据目录，422） |
+| GET | `/api/vault` | 列出 Vault 凭据元数据（**永不回显明文**） |
+| PUT | `/api/vault/{name}` | 写入/更新 Vault 凭据与工具/域名作用域 |
+| DELETE | `/api/vault/{name}` | 删除 Vault 凭据 |
 | GET | `/api/health` | **免鉴权**，返回 `status` / `version` / `started_at` / `stale` / `nonce` |
 
 ---
@@ -690,29 +705,30 @@ def next_interval_time(seconds: int, after: datetime | None = None) -> datetime:
 
 ---
 
-## 7. Service 层：13 个
+## 7. Service 层：14 个
 
 | Service | 行数 | 职责 |
 |---|---|---|
-| `session_service` | 845 | 聊天与执行主入口、并发锁、上下文压缩 |
-| `token_stats_service` | 684 | Token 统计、trace 导入、generation 落库 |
-| `auto_task_service` | 630 | 自动任务生命周期与并发 |
-| `config_service` | 555 | LLM 配置读写与校验 |
-| `agent_service` | 263 | Agent 档案聚合门面 |
-| `engine_runtime` | 196 | 引擎装配、LLM 客户端缓存、MCP 会话池 |
-| `mcp_service` | 145 | MCP 服务器与工具查询 |
+| `session_service` | 1256 | 主会话与 `/side` 旁路会话、`/steer` 中途纠偏、SSE 流翻译、并发锁、上下文压缩 |
+| `token_stats_service` | 941 | Token 统计、trace 增量导入、generation 落库与成本估算 |
+| `auto_task_service` | 630 | 自动任务生命周期、槽位预留与租约并发 |
+| `config_service` | 628 | LLM 配置读写校验、中转模型发现与 `sandbox:` 沙箱配置校验 |
+| `agent_service` | 344 | 单 Smith 档案聚合门面与 Doctor 诊断封装 |
+| `engine_runtime` | 224 | 引擎装配、LLM 客户端缓存、MCP 会话池 |
+| `mcp_service` | 158 | MCP 服务器与工具发现（含 Vault 占位符解析与错误脱敏） |
 | `skill_service` | 114 | 技能列表与启停 |
-| `project_instruction_service` | 111 | 项目指令模板 |
-| `run_state_service` | 90 | 运行状态查询与恢复 |
+| `project_instruction_service` | 111 | 项目 `.smith/SMITH.md` 模板初始化（`O_CREAT\|O_EXCL\|O_NOFOLLOW`） |
+| `run_state_service` | 90 | 运行状态查询与审批决议 |
 | `observability_service` | 85 | 可观测数据查询 |
+| `vault_service` | 62 | 本地凭据库 `VaultStore` 写接口与元数据列表（不返回明文） |
 | `agent_profile_service` | 59 | 档案文件初始化 |
-| `scheduler` | 53 | 后台调度循环 |
+| `scheduler` | 53 | 后台 60 秒调度循环（自动任务 + 记忆空闲维护） |
 
 ### 7.1 `agent_service` 是门面
 
-`agent.py` 的 31 个端点里有 20 多个都注入 `AgentService`。它把多个专门 service 聚合成一个，让路由层只依赖一个东西。
+`agent.py` 的 37 个端点里有 20 多个都注入 `AgentService`。它把多个专门 service 聚合成一个，让路由层只依赖一个东西。
 
-### 7.2 `config_service` 为什么有 555 行
+### 7.2 `config_service` 为什么有 628 行
 
 因为配置写入要做的事很多：
 
@@ -740,7 +756,7 @@ flowchart LR
 
 ### 7.4 `config_service`：一半代码在拒绝非法输入
 
-555 行里有 **18 个 `_validate_*` / `_apply_*` 方法**。为什么一个"改配置"的端点要这么多？
+628 行里有 **16 个 `_validate_*` / `_apply_*` 方法**。为什么一个"改配置"的端点要这么多？
 
 ```mermaid
 flowchart TD

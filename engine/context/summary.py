@@ -301,7 +301,7 @@ def _summary_request(
                     "content": f"[工具结果] {content[:1500]}",
                 })
             continue
-        if role == "assistant" and not content and message.get("tool_calls"):
+        if role == "assistant" and message.get("tool_calls"):
             tool_call_text = json.dumps(
                 message["tool_calls"],
                 ensure_ascii=False,
@@ -309,11 +309,17 @@ def _summary_request(
                 default=str,
             )
             source_was_trimmed = (
-                source_was_trimmed or len(tool_call_text) > 2000
+                source_was_trimmed
+                or len(tool_call_text) > 2000
+                or (isinstance(content, str) and len(content) > 2000)
             )
+            parts: list[str] = []
+            if isinstance(content, str) and content:
+                parts.append(content[:2000])
+            parts.append("[调用工具] " + tool_call_text[:2000])
             messages.append({
                 "role": "assistant",
-                "content": "[调用工具] " + tool_call_text[:2000],
+                "content": "\n".join(parts),
             })
             continue
         if role in ("user", "assistant") and isinstance(content, str) and content:
