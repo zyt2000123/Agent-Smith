@@ -11,11 +11,11 @@ import { splitMarkdownLayoutBlocks } from "./markdown-layout.js";
 import { type MarkdownSegment, splitMarkdownBlocks } from "./markdown-segments.js";
 import { MarkdownTableBlock } from "./markdown-table.js";
 import { stripEmojiIcons } from "./output.js";
+import { TOOL_PRESENTATION } from "./presentation.js";
 import { skillPresentation } from "./skill-presentation.js";
 import { SmithUiBlock as SmithUiView } from "./smith-ui.js";
 import { splitStreamingMarkdown } from "./streaming-markdown.js";
 import { truncateDisplay } from "./text-layout.js";
-import { TOOL_PRESENTATION } from "./presentation.js";
 import { ACCENT, ASSISTANT, BORDER, ERROR, INFO, MUTED, SKILL, SUCCESS, WARNING } from "./theme.js";
 import type {
   ElisionBlock,
@@ -616,13 +616,9 @@ function TurnView({
                 <Text color={MUTED}>
                   {`✂ elided ${block.elidedMessages} msg${block.elidedMessages === 1 ? "" : "s"} · ${block.totalLedgerActions} action${block.totalLedgerActions === 1 ? "" : "s"} kept`}
                 </Text>
-                {viewMode === "transcript" && block.highlights.length > 0
-                  ? block.highlights.map((item, idx) => (
-                      <Text key={`${block.id}-${idx}`} color={BORDER}>
-                        {`  - ${truncate(item, 96)}`}
-                      </Text>
-                    ))
-                  : null}
+                {viewMode === "transcript" && block.highlights.length > 0 ? (
+                  <Text color={BORDER}>{block.highlights.map((item) => `  - ${truncate(item, 96)}`).join("\n")}</Text>
+                ) : null}
               </Box>
             );
           default:

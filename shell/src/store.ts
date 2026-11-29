@@ -505,12 +505,10 @@ function applyBackgroundStreamEvent(channel: ChatChannelState, event: StreamEven
     compressing: nextPartial.compressing ?? channel.compressing,
     recoverableRunId:
       "recoverableRunId" in nextPartial ? (nextPartial.recoverableRunId ?? null) : channel.recoverableRunId,
-    pendingApproval:
-      "pendingApproval" in nextPartial ? (nextPartial.pendingApproval ?? null) : channel.pendingApproval,
+    pendingApproval: "pendingApproval" in nextPartial ? (nextPartial.pendingApproval ?? null) : channel.pendingApproval,
     approvalIndex: nextPartial.approvalIndex ?? channel.approvalIndex,
     approvalResolving: nextPartial.approvalResolving ?? channel.approvalResolving,
-    lastToolCallId:
-      "lastToolCallId" in nextPartial ? (nextPartial.lastToolCallId ?? null) : channel.lastToolCallId,
+    lastToolCallId: "lastToolCallId" in nextPartial ? (nextPartial.lastToolCallId ?? null) : channel.lastToolCallId,
   };
 }
 
@@ -652,8 +650,10 @@ export function createAppStore(initialHistory: string[] = []) {
           if ("runStartedAt" in partial) mapped.runStartedAt = partial.runStartedAt ?? null;
           if ("recoverableRunId" in partial) mapped.recoverableRunId = partial.recoverableRunId ?? null;
           if ("pendingApproval" in partial) mapped.pendingApproval = partial.pendingApproval ?? null;
-          if ("approvalIndex" in partial && partial.approvalIndex !== undefined) mapped.approvalIndex = partial.approvalIndex;
-          if ("approvalResolving" in partial && partial.approvalResolving !== undefined) mapped.approvalResolving = partial.approvalResolving;
+          if ("approvalIndex" in partial && partial.approvalIndex !== undefined)
+            mapped.approvalIndex = partial.approvalIndex;
+          if ("approvalResolving" in partial && partial.approvalResolving !== undefined)
+            mapped.approvalResolving = partial.approvalResolving;
           if ("lastToolCallId" in partial) mapped.lastToolCallId = partial.lastToolCallId ?? null;
           if ("queuedMessages" in partial && partial.queuedMessages) mapped.queuedMessages = partial.queuedMessages;
           return mapped;
@@ -699,7 +699,10 @@ export function createAppStore(initialHistory: string[] = []) {
         return {
           backgroundChannel: {
             ...s.backgroundChannel,
-            transcript: limitTranscript([...s.backgroundChannel.transcript, createSystemEntry(safe, tone)], TRANSCRIPT_LIMIT),
+            transcript: limitTranscript(
+              [...s.backgroundChannel.transcript, createSystemEntry(safe, tone)],
+              TRANSCRIPT_LIMIT,
+            ),
           },
         };
       }),

@@ -40,6 +40,7 @@ import {
 } from "./model-picker.js";
 import { MultiSelectList } from "./multi-select-list.js";
 import { PanelContainer } from "./panel-container.js";
+import { GHOST_BUDDY, HERO_HINTS, SMITH_LOGO } from "./presentation.js";
 import type { QueuedMessage } from "./queue.js";
 import { RunExplorerPanel } from "./run-panel.js";
 import {
@@ -65,7 +66,6 @@ import {
 import { type AppStore, createAppStore } from "./store.js";
 import { clearTerminal } from "./term.js";
 import { truncateDisplay } from "./text-layout.js";
-import { GHOST_BUDDY, HERO_HINTS, SMITH_LOGO } from "./presentation.js";
 import { ACCENT, BORDER, ERROR, INFO, MUTED, SELECTED_BACKGROUND, SELECTED_FOREGROUND, WARNING } from "./theme.js";
 import { TokenStatsPanel } from "./token-panel.js";
 import { TranscriptEntryView } from "./transcript.js";
@@ -74,7 +74,6 @@ import { useWindowSize } from "./window-size.js";
 
 const SHELL_VERSION = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
 const PROJECT_CWD = path.resolve(process.env.SMITH_PROJECT_CWD?.trim() || process.cwd());
-
 
 const store = createAppStore(loadHistory());
 const bridge = new NodeBridge(store);
@@ -94,7 +93,6 @@ function truncate(text: string, max = 80): string {
 function armSkill(skill: SkillSummary): void {
   getState().set({ pendingSkill: skill, panel: "chat", statusLine: "" });
 }
-
 
 /** border(2) + paddingX(6) + logo(39) + gap(3) + buddy(8) — below this the art itself will not fit. */
 const HERO_MIN_COLUMNS = 58;
@@ -810,11 +808,7 @@ function ShellFooter(props: ShellFooterProps) {
       <SkillIndicator skill={props.pendingSkill} />
       <QueuePreview items={props.queuedMessages} />
       {props.busy && props.runStartedAt !== null ? (
-        <RunProgress
-          startedAt={props.runStartedAt}
-          tokenUsage={props.turnTokenUsage}
-          turnBudget={props.turnBudget}
-        />
+        <RunProgress startedAt={props.runStartedAt} tokenUsage={props.turnTokenUsage} turnBudget={props.turnBudget} />
       ) : null}
       <FooterInput {...props} />
       <StatusHud
@@ -888,7 +882,13 @@ async function submitWhileBusy(
   slashIndex: number,
   exit: () => void,
 ): Promise<void> {
-  if (input === "/back" || input === "/side" || input.startsWith("/side ") || input === "/promote" || input.startsWith("/promote ")) {
+  if (
+    input === "/back" ||
+    input === "/side" ||
+    input.startsWith("/side ") ||
+    input === "/promote" ||
+    input.startsWith("/promote ")
+  ) {
     rememberSubmittedInput(input);
     await runShellCommand(input, { bridge, exit, getState, workingDir: PROJECT_CWD });
     return;

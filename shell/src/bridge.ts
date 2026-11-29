@@ -51,12 +51,7 @@ import { createModelPicker, type ModelPickerTarget } from "./model-picker.js";
 import { MAX_QUEUED_MESSAGES, type QueuedMessage } from "./queue.js";
 import { sanitizeTerminalText } from "./sanitize.js";
 import { createSetupDraft, fieldValue, setupFieldAt } from "./setup.js";
-import {
-  type AppStore,
-  type ChatChannel,
-  createEmptyChannelState,
-  TRANSCRIPT_LIMIT,
-} from "./store.js";
+import { type AppStore, type ChatChannel, createEmptyChannelState, TRANSCRIPT_LIMIT } from "./store.js";
 import { clearTerminal } from "./term.js";
 import {
   appendQueuedSteering,
@@ -406,10 +401,7 @@ export class NodeBridge {
       }
     }
     this.s.set({
-      statusLine:
-        requeued > 0
-          ? `Cancelled. Moved ${requeued} pending steer(s) to queue.`
-          : "Cancelled.",
+      statusLine: requeued > 0 ? `Cancelled. Moved ${requeued} pending steer(s) to queue.` : "Cancelled.",
     });
     return true;
   }
@@ -884,7 +876,9 @@ export class NodeBridge {
       const lines = checkpoints.map(
         (cp) => `- \`${cp.run_id}\` (${cp.file_count} file${cp.file_count === 1 ? "" : "s"}, ${cp.created_at})`,
       );
-      this.s.pushSystemLine(`File checkpoints (newest first):\n${lines.join("\n")}\nRun \`/undo\` or \`/undo <run-id>\` to rewind.`);
+      this.s.pushSystemLine(
+        `File checkpoints (newest first):\n${lines.join("\n")}\nRun \`/undo\` or \`/undo <run-id>\` to rewind.`,
+      );
       this.s.set({ panel: "chat", statusLine: `${checkpoints.length} checkpoint(s) available.` });
     } catch (error) {
       this.s.pushSystemLine(`Failed to list checkpoints: ${errorMessage(error)}`, "error");
@@ -1236,7 +1230,13 @@ export class NodeBridge {
     const controller = this.startRequest(channel);
     try {
       this.s.pushTurnForChannel(channel, text);
-      const session = await this.getOrCreateSession(ready.baseUrl, ready.currentSession, text, controller.signal, channel);
+      const session = await this.getOrCreateSession(
+        ready.baseUrl,
+        ready.currentSession,
+        text,
+        controller.signal,
+        channel,
+      );
       if (controller.signal.aborted) return true;
       await this.streamResponse(ready.baseUrl, session, text, skillName, controller.signal, channel);
       if (controller.signal.aborted) return true;
@@ -1252,7 +1252,9 @@ export class NodeBridge {
     return true;
   }
 
-  private getReadySession(channel: ChatChannel = this.s.activeChannel): { baseUrl: string; currentSession: Session | null } | null {
+  private getReadySession(
+    channel: ChatChannel = this.s.activeChannel,
+  ): { baseUrl: string; currentSession: Session | null } | null {
     const { baseUrl, agent } = this.s;
     const currentSession = this.s.getChannelState(channel)?.session ?? null;
     if (baseUrl && agent) return { baseUrl, currentSession };

@@ -394,11 +394,7 @@ export function removeApprovalNotice(entries: TranscriptEntry[], approvalId: str
   return entries.filter((entry) => entry.kind !== "system" || entry.approvalId !== approvalId);
 }
 
-export function appendQueuedSteering(
-  entries: TranscriptEntry[],
-  steerId: string,
-  content: string,
-): TranscriptEntry[] {
+export function appendQueuedSteering(entries: TranscriptEntry[], steerId: string, content: string): TranscriptEntry[] {
   const trimmed = content.trim();
   if (!trimmed) return entries;
   return updateLastTurn(entries, (turn) => {

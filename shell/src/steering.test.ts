@@ -55,20 +55,24 @@ test("out-of-order parallel tool_call and tool_result converge accurately by cal
   });
 
   // Complete c3 first, then c1, then c2
-  store.getState().applyEvent({ type: "tool_result", id: "c3", error: false, blocked: false, preflight: false, summary: "3 files" });
+  store
+    .getState()
+    .applyEvent({ type: "tool_result", id: "c3", error: false, blocked: false, preflight: false, summary: "3 files" });
   assert.deepEqual(store.getState().toolActivity.running, { c1: "read_file", c2: "grep" });
 
-  store.getState().applyEvent({ type: "tool_result", id: "c1", error: false, blocked: false, preflight: false, summary: "ok" });
+  store
+    .getState()
+    .applyEvent({ type: "tool_result", id: "c1", error: false, blocked: false, preflight: false, summary: "ok" });
   assert.deepEqual(store.getState().toolActivity.running, { c2: "grep" });
 
-  store.getState().applyEvent({ type: "tool_result", id: "c2", error: true, blocked: false, preflight: false, summary: "err" });
+  store
+    .getState()
+    .applyEvent({ type: "tool_result", id: "c2", error: true, blocked: false, preflight: false, summary: "err" });
   assert.deepEqual(store.getState().toolActivity.running, {});
 
   const turn = store.getState().transcript[0];
   assert.ok(turn?.kind === "turn");
-  const states = turn.blocks
-    .filter((b) => b.type === "tool")
-    .map((b) => [b.toolCallId, b.state]);
+  const states = turn.blocks.filter((b) => b.type === "tool").map((b) => [b.toolCallId, b.state]);
   assert.deepEqual(states, [
     ["c1", "success"],
     ["c2", "error"],
@@ -129,7 +133,10 @@ test("bridge.steerMessage injects into active run and falls back to queue on inb
     assert.equal(first, true);
     const turn = store.getState().transcript[0];
     assert.ok(turn?.kind === "turn");
-    assert.equal(turn.blocks.some((b) => b.type === "steering" && b.steerId === "st_abc"), true);
+    assert.equal(
+      turn.blocks.some((b) => b.type === "steering" && b.steerId === "st_abc"),
+      true,
+    );
 
     const second = await bridge.steerMessage("overflow message");
     assert.equal(second, true);
@@ -169,7 +176,8 @@ test("M7/M9: steerMessage locks channel across switch and no_active_run fallback
   store.getState().pushTurn("main task");
 
   const bridge = new NodeBridge(store);
-  const requests = (bridge as unknown as { activeRequests: Record<"main" | "side", AbortController | null> }).activeRequests;
+  const requests = (bridge as unknown as { activeRequests: Record<"main" | "side", AbortController | null> })
+    .activeRequests;
   requests.main = new AbortController();
 
   let resolvePost!: (res: Response) => void;
@@ -223,7 +231,10 @@ test("M7/M9: steerMessage locks channel across switch and no_active_run fallback
     assert.equal(store.getState().transcript.length, 0);
     const bgTurn = store.getState().backgroundChannel?.transcript[0];
     assert.ok(bgTurn?.kind === "turn");
-    assert.equal(bgTurn.blocks.some((b) => b.type === "steering" && b.steerId === "st_main_only"), true);
+    assert.equal(
+      bgTurn.blocks.some((b) => b.type === "steering" && b.steerId === "st_main_only"),
+      true,
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -287,7 +298,10 @@ test("M8: reportRequestError with pendingApproval keeps tool interrupted as erro
   assert.ok(toolBlock?.type === "tool");
   assert.equal(toolBlock.state, "error");
   // Approval system notice was also removed
-  assert.equal(state.transcript.some((e) => e.kind === "system" && e.approvalId === "appr-1"), false);
+  assert.equal(
+    state.transcript.some((e) => e.kind === "system" && e.approvalId === "appr-1"),
+    false,
+  );
 });
 
 test("M10: cancelRequest requeues unapplied steers and steering_deferred bypasses queue cap", async () => {
@@ -308,7 +322,8 @@ test("M10: cancelRequest requeues unapplied steers and steering_deferred bypasse
   store.getState().pushTurn("work");
 
   const bridge = new NodeBridge(store);
-  const requests = (bridge as unknown as { activeRequests: Record<"main" | "side", AbortController | null> }).activeRequests;
+  const requests = (bridge as unknown as { activeRequests: Record<"main" | "side", AbortController | null> })
+    .activeRequests;
   requests.main = new AbortController();
 
   const originalFetch = globalThis.fetch;
